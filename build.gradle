@@ -1,0 +1,43 @@
+buildscript {
+    repositories {
+        mavenCentral()
+        google()
+    }
+    dependencies {
+        classpath "com.android.tools.build:gradle:8.13.2"
+    }
+}
+
+allprojects {
+    repositories {
+        google()
+        mavenCentral()
+        maven { url "https://jitpack.io" }
+    }
+}
+
+// Signing key shared by the app and by the X loader (the loader embeds the hash of the signing
+// certificate and refuses to run if the installed app is signed with another one).
+// CI provides the key through TX_KEYSTORE_* environment variables (GitHub secrets).
+// Without them, a throwaway key is generated in .signing/ so local builds still work.
+def resolveSigning = {
+    def env = System.getenv()
+    if (env['TX_KEYSTORE_FILE']) {
+        def pass = env['TX_KEYSTORE_PASSWORD']
+        return [file: file(env['TX_KEYSTORE_FILE']), alias: env['TX_KEY_ALIAS'] ?: 'alias',
+                storePass: pass, keyPass: env['TX_KEY_PASSWORD'] ?: pass]
+    }
+    def ks = file("$rootDir/.signing/debug.jks")
+    if (!ks.exists()) {
+        ks.parentFile.mkdirs()
+        def cmd = ["${System.getProperty('java.home')}/bin/keytool", '-genkeypair', '-keystore', ks.path,
+                   '-storetype', 'PKCS12', '-alias', 'alias', '-keyalg', 'RSA', '-keysize', '2048',
+                   '-validity', '10000', '-storepass', 'txhome-local', '-keypass', 'txhome-local',
+                   '-dname', 'CN=tx-home local debug']
+        def proc = cmd.execute()
+        proc.waitForProcessOutput(System.out, System.err)
+        if (proc.exitValue() != 0) throw new GradleException('keytool failed to create the local debug key')
+    }
+    return [file: ks, alias: 'alias', storePass: 'txhome-local', keyPass: 'txhome-local']
+}
+ext.txSigning = resolveSigning()

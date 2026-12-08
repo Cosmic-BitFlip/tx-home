@@ -1,0 +1,4 @@
+#!@PREFIX@/bin/sh
+# Abre um app Android pelo pacote: android-launch <pacote>
+[ $# -ge 1 ] || { echo "uso: android-launch <pacote>" >&2; exit 1; }
+exec @PREFIX@/libexec/termux-api AndroidLaunch --es package "$1"

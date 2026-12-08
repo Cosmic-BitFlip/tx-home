@@ -1,0 +1,4 @@
+include ':app', ':termux-shared', ':terminal-emulator', ':terminal-view'
+include ':lorie'
+include ':shell-loader:stub'
+include ':shell-loader'

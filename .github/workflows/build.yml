@@ -1,0 +1,75 @@
+name: Build
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      # Signing key (repository secrets). Without them the APK is signed with a throwaway key
+      # and no release is published.
+      KS_B64: ${{ secrets.TX_KEYSTORE_B64 }}
+      TX_KEYSTORE_PASSWORD: ${{ secrets.TX_KEYSTORE_PASSWORD }}
+      X11_COMMIT: cde380c2abae8bb54c69eaf983167a8cebbfd047
+      TERMUX_PACKAGE_VARIANT: apt-android-7
+      TERMUX_APP_VERSION_NAME: 0.1.0-dev
+      TERMUX_SPLIT_APKS_FOR_DEBUG_BUILDS: "0"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Dependencias do servidor X
+        run: sudo apt-get update && sudo apt-get install -y bison patch python3
+
+      - name: Instalar NDK e CMake
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;29.0.14206865" "cmake;3.22.1"
+          echo "ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/29.0.14206865" >> "$GITHUB_ENV"
+
+      # O zip do termux-x11 nao traz os submodulos (xserver, libx11, ...). Busca no commit fixado.
+      - name: Preencher fontes nativas do X11
+        run: |
+          git clone https://github.com/termux/termux-x11 /tmp/x11
+          git -C /tmp/x11 checkout "$X11_COMMIT"
+          git -C /tmp/x11 submodule update --init --recursive --depth 1 --jobs 8
+          rsync -a --exclude '.git' /tmp/x11/lorie/src/main/cpp/ lorie/src/main/cpp/
+          test -f lorie/src/main/cpp/xserver/meson.build
+
+      - name: Prepare signing key
+        if: env.KS_B64 != ''
+        run: |
+          echo "$KS_B64" | base64 -d > "$RUNNER_TEMP/tx.jks"
+          echo "TX_KEYSTORE_FILE=$RUNNER_TEMP/tx.jks" >> "$GITHUB_ENV"
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - name: Build debug APK
+        run: ./gradlew assembleDebug --stacktrace
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tx-home-debug
+          path: app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+
+      - name: Publish release (latest)
+        if: env.KS_B64 != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp "$(ls app/build/outputs/apk/debug/*.apk | head -n1)" tx-home.apk
+          gh release delete latest --yes --cleanup-tag || true
+          gh release create latest tx-home.apk --prerelease --target "$GITHUB_SHA" \
+            --title "tx-home (latest build)" --notes "Automatic build of commit $GITHUB_SHA."
