@@ -221,6 +221,7 @@
             android:exported="false">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
             </intent-filter>
         </receiver>
 
@@ -231,6 +232,11 @@
 
         <service
             android:name=".app.TermuxService"
+            android:exported="false" />
+
+        <!-- tx-home: dono do servidor X; as telas so se anexam a ele -->
+        <service
+            android:name=".app.TxService"
             android:exported="false" />
 
         <service

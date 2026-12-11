@@ -298,8 +298,60 @@ tasks.register('buildTxApi') {
     }
 }
 
+// txd (Rust): daemon que expoe funcoes do Android como arquivos. Opcional no build local:
+// sem cargo/target a tarefa avisa e segue (no CI, TX_REQUIRE_TXD=1 torna a falha fatal).
+tasks.register('buildTxd') {
+    def srcDir = rootProject.layout.projectDirectory.dir('txd').asFile
+    def outDir = txAssets.map { it.dir("txhome/rust") }
+    def targetDir = layout.buildDirectory.dir('txd-target')
+    inputs.files(fileTree(dir: srcDir, excludes: ['target/**']))
+    inputs.property('abis', txAbis.join(','))
+    outputs.dir(outDir)
+    doLast {
+        def required = System.getenv('TX_REQUIRE_TXD') == '1'
+        def sdk = System.getenv('ANDROID_HOME') ?: System.getenv('ANDROID_SDK_ROOT')
+        def ndk = System.getenv('ANDROID_NDK_ROOT') ?: (sdk ? "$sdk/ndk/${project.properties.ndkVersion}" : android.ndkDirectory.absolutePath)
+        def clangDir = new File(ndk, "toolchains/llvm/prebuilt/linux-x86_64/bin")
+        // abi -> [triple do rust, triple do clang]
+        def triples = ['arm64-v8a'  : ['aarch64-linux-android', 'aarch64-linux-android'],
+                       'armeabi-v7a': ['armv7-linux-androideabi', 'armv7a-linux-androideabi'],
+                       'x86_64'     : ['x86_64-linux-android', 'x86_64-linux-android'],
+                       'x86'        : ['i686-linux-android', 'i686-linux-android']]
+        def cargo = System.getenv('CARGO') ?: 'cargo'
+        txAbis.each { abi ->
+            def t = triples[abi]
+            if (t == null) return
+            def linker = new File(clangDir, "${t[1]}24-clang").absolutePath
+            def envKey = "CARGO_TARGET_${t[0].toUpperCase().replace('-', '_')}_LINKER".toString()
+            def pb = new ProcessBuilder(cargo, 'build', '--release', '--target', t[0],
+                    '--manifest-path', new File(srcDir, 'Cargo.toml').absolutePath)
+            pb.environment().put(envKey, linker)
+            pb.environment().put('CARGO_TARGET_DIR', targetDir.get().asFile.absolutePath)
+            pb.redirectErrorStream(true)
+            Process proc = null
+            try {
+                proc = pb.start()
+            } catch (IOException e) {
+                if (required) throw new GradleException("cargo nao encontrado: ${e.message}")
+                logger.warn("tx-home: cargo nao encontrado; o txd nao sera incluido (${e.message})")
+                return
+            }
+            def text = proc.inputStream.text
+            if (proc.waitFor() != 0) {
+                if (required) throw new GradleException("cargo falhou para $abi:\n$text")
+                logger.warn("tx-home: cargo falhou para $abi; o txd nao sera incluido:\n$text")
+                return
+            }
+            def built = new File(targetDir.get().asFile, "${t[0]}/release/txd")
+            def dest = new File(outDir.get().asFile, "$abi/txd")
+            dest.parentFile.mkdirs()
+            dest.bytes = built.bytes
+        }
+    }
+}
+
 tasks.configureEach { t ->
     if (t.name.contains('Assets') || t.name.startsWith('lint') || t.name.startsWith('extract')) {
-        if (!t.name.startsWith('buildTx')) t.dependsOn('buildTxLoader', 'buildTxApi')
+        if (!t.name.startsWith('buildTx')) t.dependsOn('buildTxLoader', 'buildTxApi', 'buildTxd')
     }
 }

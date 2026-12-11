@@ -41,6 +41,10 @@ public class SystemEventReceiver extends BroadcastReceiver {
             case Intent.ACTION_BOOT_COMPLETED:
                 onActionBootCompleted(context, intent);
                 break;
+            case Intent.ACTION_MY_PACKAGE_REPLACED:
+                // app atualizado: o servico morreu junto; religa a ponte rapida e o txd
+                com.termux.app.TxService.startInBackground(context);
+                break;
             case Intent.ACTION_PACKAGE_ADDED:
             case Intent.ACTION_PACKAGE_REMOVED:
             case Intent.ACTION_PACKAGE_REPLACED:
@@ -53,6 +57,8 @@ public class SystemEventReceiver extends BroadcastReceiver {
 
     public synchronized void onActionBootCompleted(@NonNull Context context, @NonNull Intent intent) {
         TermuxShellManager.onActionBootCompleted(context, intent);
+        // tx-home: ponte rapida + txd desde o boot (o desktop so sobe se pedido)
+        com.termux.app.TxService.startInBackground(context);
     }
 
     public synchronized void onActionPackageUpdated(@NonNull Context context, @NonNull Intent intent) {

@@ -42,3 +42,6 @@ Thumbs.db
 *.jks
 *.keystore
 *.b64
+
+# txd (Rust)
+txd/target/
