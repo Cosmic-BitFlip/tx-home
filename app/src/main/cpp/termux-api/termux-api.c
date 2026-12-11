@@ -24,6 +24,20 @@
 
 #define TERMUX_API_PACKAGE_VERSION "0.60.1"
 
+// tx-home: o TxService (servico em primeiro plano) atualiza este arquivo a cada poucos
+// segundos. Enquanto ele estiver fresco o processo do app esta ativo (nao congelado), e o
+// socket de escuta responde na hora, sem precisar do `am broadcast` (que sobe uma JVM e
+// leva segundos). Arquivo velho/ausente = comportamento original.
+#define TX_AWAKE_FILE PREFIX "/var/android/.awake"
+#define TX_AWAKE_MAX_AGE_SECS 20
+
+static bool tx_service_awake(void) {
+    struct stat st;
+    if (stat(TX_AWAKE_FILE, &st) != 0) return false;
+    time_t now = time(NULL);
+    return now >= st.st_mtime && (now - st.st_mtime) <= TX_AWAKE_MAX_AGE_SECS;
+}
+
 #ifndef PREFIX
 # define PREFIX "/data/data/com.termux/files/usr"
 #endif
@@ -76,7 +90,7 @@ _Noreturn void contact_plugin_v2(int argc, char** argv,
     // - https://github.com/termux/termux-api/issues/638#issuecomment-1813233924
     int listenfd = -1;
     #ifdef __ANDROID__
-        if (android_get_device_api_level() < 34) {
+        if (android_get_device_api_level() < 34 || tx_service_awake()) {
             listenfd = socket(AF_UNIX, SOCK_STREAM|SOCK_CLOEXEC, 0);
         }
     #endif

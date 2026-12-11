@@ -51,6 +51,8 @@ public final class TxService extends Service implements AppShell.AppShellClient 
     private static final long BOOT_GRACE_MS = 25_000;
     /** Tempo minimo entre duas tentativas de subir o txd. */
     private static final long TXD_GRACE_MS = 15_000;
+    /** Batimento do arquivo .awake (o cliente do termux-api exige idade <= 20 s). */
+    private static final long BEAT_MS = 5_000;
     /** Depois de varias falhas seguidas, vigia mais devagar. */
     private static final int FAILURES_BEFORE_BACKOFF = 5;
     private static final long BACKOFF_CHECK_MS = 60_000;
@@ -64,6 +66,7 @@ public final class TxService extends Service implements AppShell.AppShellClient 
     private int mFailures;           // idem
     private volatile boolean mStopping;
     private final Runnable mTick = this::tick;
+    private final Runnable mBeat = this::beat;
 
     @Override
     public void onCreate() {
@@ -73,6 +76,7 @@ public final class TxService extends Service implements AppShell.AppShellClient 
         mHandler = new Handler(mThread.getLooper());
         setupNotificationChannel();
         startForeground(NOTIFICATION_ID, buildNotification("iniciando..."));
+        mHandler.post(mBeat);
     }
 
     @Override
@@ -83,6 +87,7 @@ public final class TxService extends Service implements AppShell.AppShellClient 
         if (ACTION_STOP.equals(action)) {
             mStopping = true;
             mHandler.removeCallbacksAndMessages(null);
+            awakeFile().delete();
             stopForeground(true);
             stopSelf();
             return START_NOT_STICKY;
@@ -97,6 +102,7 @@ public final class TxService extends Service implements AppShell.AppShellClient 
     @Override
     public void onDestroy() {
         mStopping = true;
+        awakeFile().delete();
         if (mThread != null) mThread.quitSafely();
         super.onDestroy();
     }
@@ -156,6 +162,30 @@ public final class TxService extends Service implements AppShell.AppShellClient 
         superviseTxd();
 
         mHandler.postDelayed(mTick, next);
+    }
+
+    // ---------------------------------------------------------------- heartbeat
+
+    private static File awakeFile() {
+        return new File(TermuxConstants.TERMUX_PREFIX_DIR_PATH + "/var/android/.awake");
+    }
+
+    /**
+     * Marca "o processo esta ativo". Enquanto este arquivo estiver fresco, o libexec/termux-api
+     * fala direto com o SocketListener em vez de chamar `am broadcast` (segundos a menos por comando).
+     */
+    private void beat() {
+        if (mStopping) return;
+        try {
+            File f = awakeFile();
+            File dir = f.getParentFile();
+            if (dir != null && !dir.exists()) dir.mkdirs();
+            if (!f.exists()) f.createNewFile();
+            f.setLastModified(System.currentTimeMillis());
+        } catch (Exception e) {
+            Logger.logWarn(LOG_TAG, "heartbeat: " + e.getMessage());
+        }
+        mHandler.postDelayed(mBeat, BEAT_MS);
     }
 
     // ---------------------------------------------------------------- txd (Android como arquivos)
