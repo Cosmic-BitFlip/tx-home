@@ -39,13 +39,29 @@ jobs:
           echo "ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/29.0.14206865" >> "$GITHUB_ENV"
 
       # O zip do termux-x11 nao traz os submodulos (xserver, libx11, ...). Busca no commit fixado.
+      - name: Cache das fontes do X11 (clone + submodulos)
+        id: x11src
+        uses: actions/cache@v4
+        with:
+          path: /tmp/x11
+          key: x11-src-${{ env.X11_COMMIT }}
+
       - name: Preencher fontes nativas do X11
         run: |
-          git clone https://github.com/termux/termux-x11 /tmp/x11
+          [ -d /tmp/x11/.git ] || git clone https://github.com/termux/termux-x11 /tmp/x11
           git -C /tmp/x11 checkout "$X11_COMMIT"
           git -C /tmp/x11 submodule update --init --recursive --depth 1 --jobs 8
           rsync -a --exclude '.git' /tmp/x11/lorie/src/main/cpp/ lorie/src/main/cpp/
           test -f lorie/src/main/cpp/xserver/meson.build
+
+      # Compilar o xserver/libs do zero leva dezenas de minutos; reaproveita o build do CMake.
+      - name: Cache do build nativo (lorie)
+        uses: actions/cache@v4
+        with:
+          path: lorie/.cxx
+          key: lorie-cxx-${{ env.X11_COMMIT }}-${{ hashFiles('lorie/src/main/cpp/CMakeLists.txt', 'lorie/src/main/cpp/recipes/**', 'lorie/src/main/cpp/patches/**', 'lorie/src/main/cpp/lorie/**') }}
+          restore-keys: |
+            lorie-cxx-${{ env.X11_COMMIT }}-
 
       - name: Prepare signing key
         if: env.KS_B64 != ''

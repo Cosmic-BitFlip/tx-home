@@ -1,0 +1,254 @@
+package com.termux.app;
+
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.app.Service;
+import android.content.Context;
+import android.content.Intent;
+import android.net.LocalSocket;
+import android.net.LocalSocketAddress;
+import android.os.Build;
+import android.os.Handler;
+import android.os.HandlerThread;
+import android.os.IBinder;
+
+import androidx.annotation.Nullable;
+
+import com.termux.R;
+import com.termux.shared.logger.Logger;
+import com.termux.shared.shell.command.ExecutionCommand;
+import com.termux.shared.shell.command.ExecutionCommand.Runner;
+import com.termux.shared.shell.command.runner.app.AppShell;
+import com.termux.shared.termux.TermuxConstants;
+import com.termux.shared.termux.shell.TermuxShellManager;
+import com.termux.shared.termux.shell.command.environment.TermuxShellEnvironment;
+
+import java.io.File;
+
+/**
+ * Dono do desktop. Servico em primeiro plano que:
+ *  - instala/atualiza os scripts embutidos e sincroniza os .desktop;
+ *  - garante que o servidor X esteja de pe (roda ~/.tx-start.sh quando nao esta);
+ *  - vigia o servidor e o reinicia se ele morrer.
+ *
+ * As telas (HomeActivity, com.termux.x11.MainActivity) viram so janelas: podem ser
+ * recriadas pelo Android a qualquer momento sem derrubar o X nem os apps.
+ */
+public final class TxService extends Service implements AppShell.AppShellClient {
+
+    static final String ACTION_START = "com.termux.app.action.TX_START";
+    static final String ACTION_STOP = "com.termux.app.action.TX_STOP";
+
+    private static final String LOG_TAG = "TxService";
+    private static final String CHANNEL_ID = "tx_home_service";
+    private static final int NOTIFICATION_ID = 1338;
+
+    /** Intervalo entre verificacoes do X. */
+    private static final long CHECK_MS = 10_000;
+    /** Tempo para o X subir depois de lancado, antes de considerar falha. */
+    private static final long BOOT_GRACE_MS = 25_000;
+    /** Depois de varias falhas seguidas, vigia mais devagar. */
+    private static final int FAILURES_BEFORE_BACKOFF = 5;
+    private static final long BACKOFF_CHECK_MS = 60_000;
+
+    private HandlerThread mThread;
+    private Handler mHandler;
+
+    private boolean mPrepared;       // so mexe no mHandler thread
+    private long mLastLaunchMs;      // idem
+    private int mFailures;           // idem
+    private volatile boolean mStopping;
+    private final Runnable mTick = this::tick;
+
+    @Override
+    public void onCreate() {
+        super.onCreate();
+        mThread = new HandlerThread("tx-service");
+        mThread.start();
+        mHandler = new Handler(mThread.getLooper());
+        setupNotificationChannel();
+        startForeground(NOTIFICATION_ID, buildNotification("iniciando..."));
+    }
+
+    @Override
+    public int onStartCommand(Intent intent, int flags, int startId) {
+        // intent == null: o Android recriou o servico depois de matar o processo (START_STICKY)
+        String action = intent == null ? ACTION_START : intent.getAction();
+
+        if (ACTION_STOP.equals(action)) {
+            mStopping = true;
+            mHandler.removeCallbacksAndMessages(null);
+            stopForeground(true);
+            stopSelf();
+            return START_NOT_STICKY;
+        }
+
+        // reforca o primeiro plano (startForegroundService exige startForeground a cada start)
+        startForeground(NOTIFICATION_ID, buildNotification("desktop ativo"));
+        mHandler.post(this::onStartRequested);
+        return START_STICKY;
+    }
+
+    @Override
+    public void onDestroy() {
+        mStopping = true;
+        if (mThread != null) mThread.quitSafely();
+        super.onDestroy();
+    }
+
+    @Nullable
+    @Override
+    public IBinder onBind(Intent intent) {
+        return null;
+    }
+
+    // ---------------------------------------------------------------- worker thread
+
+    private void onStartRequested() {
+        if (mStopping) return;
+
+        if (!TxHomeInstaller.isBootstrapInstalled()) {
+            // bootstrap ainda nao instalado: tenta de novo depois
+            mHandler.removeCallbacks(mTick);
+            mHandler.postDelayed(mTick, CHECK_MS);
+            return;
+        }
+
+        if (!mPrepared) {
+            mPrepared = TxHomeInstaller.install(this);
+        }
+        // a cada Home: mantem os atalhos .desktop em dia (e idempotente)
+        DesktopSync.syncAsync(getApplicationContext());
+
+        mHandler.removeCallbacks(mTick);
+        tick();
+    }
+
+    /** Verifica o X; relanca se caiu. Reagenda a si mesmo. */
+    private void tick() {
+        if (mStopping) return;
+
+        long next = CHECK_MS;
+        if (TxHomeInstaller.isBootstrapInstalled() && mPrepared) {
+            if (isXAlive()) {
+                if (mFailures != 0) Logger.logInfo(LOG_TAG, "X voltou depois de " + mFailures + " falha(s)");
+                mFailures = 0;
+                updateNotification("desktop ativo");
+            } else if (System.currentTimeMillis() - mLastLaunchMs > BOOT_GRACE_MS) {
+                if (mLastLaunchMs != 0) mFailures++;
+                launchStartScript();
+                if (mFailures >= FAILURES_BEFORE_BACKOFF) {
+                    updateNotification("X nao sobe - veja ~/.tx-home/start.log");
+                    next = BACKOFF_CHECK_MS;
+                } else {
+                    updateNotification(mLastLaunchMs != 0 && mFailures > 0 ? "reiniciando o X..." : "iniciando o X...");
+                }
+            }
+        } else if (TxHomeInstaller.isBootstrapInstalled()) {
+            mPrepared = TxHomeInstaller.install(this);
+        }
+
+        mHandler.postDelayed(mTick, next);
+    }
+
+    /** O X esta de pe se o socket existe E aceita conexao (socket velho recusa). */
+    private boolean isXAlive() {
+        File socket = xSocketFile();
+        if (!socket.exists()) return false;
+        LocalSocket s = new LocalSocket();
+        try {
+            s.connect(new LocalSocketAddress(socket.getAbsolutePath(), LocalSocketAddress.Namespace.FILESYSTEM));
+            return true;
+        } catch (Exception e) {
+            return false;
+        } finally {
+            try { s.close(); } catch (Exception ignored) { }
+        }
+    }
+
+    private static File xSocketFile() {
+        return new File(TermuxConstants.TERMUX_TMP_PREFIX_DIR_PATH + "/.X11-unix/X0");
+    }
+
+    /** Remove restos de um X que morreu, senao o novo servidor se recusa a subir. */
+    private void cleanStaleX() {
+        File socket = xSocketFile();
+        if (socket.exists() && !socket.delete())
+            Logger.logWarn(LOG_TAG, "nao consegui remover socket velho: " + socket);
+        File lock = new File(TermuxConstants.TERMUX_TMP_PREFIX_DIR_PATH + "/.X0-lock");
+        if (lock.exists()) lock.delete();
+    }
+
+    private void launchStartScript() {
+        cleanStaleX();
+        mLastLaunchMs = System.currentTimeMillis();
+
+        File script = new File(TermuxConstants.TERMUX_HOME_DIR_PATH, ".tx-start.sh");
+        if (!script.exists()) {
+            Logger.logWarn(LOG_TAG, "~/.tx-start.sh nao existe; abra o terminal para rodar o setup");
+            return;
+        }
+
+        ExecutionCommand cmd = new ExecutionCommand(TermuxShellManager.getNextShellId(),
+                TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + "/bash",
+                new String[]{"-c",
+                        "mkdir -p \"$HOME/.tx-home\"; . \"$HOME/.tx-start.sh\" >>\"$HOME/.tx-home/start.log\" 2>&1"},
+                null, TermuxConstants.TERMUX_HOME_DIR_PATH, Runner.APP_SHELL.getName(), false);
+        cmd.commandLabel = "tx-start";
+        cmd.setShellCommandShellEnvironment = true;
+
+        AppShell shell = AppShell.execute(this, cmd, this, new TermuxShellEnvironment(), null, false);
+        if (shell == null)
+            Logger.logError(LOG_TAG, "falha ao executar .tx-start.sh");
+        else
+            Logger.logInfo(LOG_TAG, "tx-start lancado");
+    }
+
+    @Override
+    public void onAppShellExited(AppShell appShell) {
+        // O script termina logo (o X e o desktop ficam em segundo plano). Quem decide se o X
+        // esta vivo e o tick(); aqui so registramos erro do proprio script.
+        if (appShell == null) return;
+        Integer exit = appShell.getExecutionCommand().resultData.exitCode;
+        if (exit != null && exit != 0)
+            Logger.logWarn(LOG_TAG, "tx-start saiu com codigo " + exit);
+    }
+
+    // ---------------------------------------------------------------- notificacao
+
+    private void setupNotificationChannel() {
+        if (Build.VERSION.SDK_INT < 26) return;
+        NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+        if (nm == null) return;
+        NotificationChannel ch = new NotificationChannel(CHANNEL_ID, "tx-home desktop",
+                NotificationManager.IMPORTANCE_MIN);
+        ch.setDescription("Mantem o servidor X e o desktop ativos");
+        ch.setShowBadge(false);
+        nm.createNotificationChannel(ch);
+    }
+
+    private Notification buildNotification(String text) {
+        Intent open = new Intent(this, com.termux.x11.MainActivity.class)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT);
+        int piFlags = PendingIntent.FLAG_UPDATE_CURRENT | (Build.VERSION.SDK_INT >= 23 ? PendingIntent.FLAG_IMMUTABLE : 0);
+        PendingIntent pi = PendingIntent.getActivity(this, 0, open, piFlags);
+
+        Notification.Builder b = Build.VERSION.SDK_INT >= 26
+                ? new Notification.Builder(this, CHANNEL_ID)
+                : new Notification.Builder(this).setPriority(Notification.PRIORITY_MIN);
+        b.setContentTitle("tx-home")
+                .setContentText(text)
+                .setSmallIcon(R.drawable.ic_service_notification)
+                .setContentIntent(pi)
+                .setOngoing(true)
+                .setShowWhen(false);
+        return b.build();
+    }
+
+    private void updateNotification(String text) {
+        NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+        if (nm != null) nm.notify(NOTIFICATION_ID, buildNotification(text));
+    }
+}

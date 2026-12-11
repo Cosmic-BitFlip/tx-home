@@ -233,6 +233,11 @@
             android:name=".app.TermuxService"
             android:exported="false" />
 
+        <!-- tx-home: dono do servidor X; as telas so se anexam a ele -->
+        <service
+            android:name=".app.TxService"
+            android:exported="false" />
+
         <service
             android:name=".app.RunCommandService"
             android:exported="true"

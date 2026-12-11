@@ -1,11 +1,21 @@
 #!@PREFIX@/bin/bash
-# Primeira execucao: atualiza, instala dependencias, libera storage.
+# Primeira execucao: instala so o necessario para o X e o audio subirem.
 set -e
 D="$HOME/.tx-home"; mkdir -p "$D"
 echo "== tx-home: configuracao inicial =="
 pkg update -y && pkg upgrade -y
 pkg install -y x11-repo
-pkg install -y xkeyboard-config dbus openbox xterm
+# base minima: teclado do X, dbus e PulseAudio
+pkg install -y xkeyboard-config dbus pulseaudio
+
+echo
+ans=n
+read -r -p "Instalar o desktop XFCE completo? [s/N] (N = so openbox + xterm, leve) " ans || ans=n
+case "$ans" in
+    [sSyY]*) pkg install -y xfce4 xfce4-terminal ;;
+    *)       pkg install -y openbox xterm ;;
+esac
+
 termux-setup-storage || true
 [ -f "$HOME/.tx-start.sh" ] || cp @PREFIX@/share/tx-home/tx-start.sh "$HOME/.tx-start.sh"
 touch "$D/setup-done"
