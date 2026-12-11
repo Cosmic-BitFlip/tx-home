@@ -24,6 +24,10 @@
 
 #define TERMUX_API_PACKAGE_VERSION "0.60.1"
 
+#ifndef PREFIX
+# define PREFIX "/data/data/com.termux/files/usr"
+#endif
+
 // tx-home: o TxService (servico em primeiro plano) atualiza este arquivo a cada poucos
 // segundos. Enquanto ele estiver fresco o processo do app esta ativo (nao congelado), e o
 // socket de escuta responde na hora, sem precisar do `am broadcast` (que sobe uma JVM e
@@ -37,10 +41,6 @@ static bool tx_service_awake(void) {
     time_t now = time(NULL);
     return now >= st.st_mtime && (now - st.st_mtime) <= TX_AWAKE_MAX_AGE_SECS;
 }
-
-#ifndef PREFIX
-# define PREFIX "/data/data/com.termux/files/usr"
-#endif
 
 #define LISTEN_SOCKET_ADDRESS "com.termux.api://listen"
 
