@@ -1,0 +1,18 @@
+[package]
+name = "txwl"
+version = "0.1.0"
+edition = "2021"
+description = "tx-home: base Wayland (libs substitutas drm/gbm/input/seat + protocolo com o app)"
+
+# Sem dependencias externas de proposito (igual ao txd): so a biblioteca padrao.
+[dependencies]
+
+[lib]
+name = "txwl"
+path = "src/lib.rs"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
