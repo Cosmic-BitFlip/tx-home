@@ -74,6 +74,9 @@ final class TxHomeInstaller {
             copyAsset(ctx, "txhome/native/" + abi + "/termux-api", api);
             Os.chmod(api.getAbsolutePath(), 0700);
 
+            // 6) txd (daemon Rust): opcional, so existe se o build conseguiu compila-lo
+            installTxd(ctx, bin);
+
             new File(PREFIX, "tmp").mkdirs();
             writeText(stampFile, stamp, 0600);
             Logger.logInfo(LOG_TAG, "tx-home instalado (abi=" + abi + ")");
@@ -81,6 +84,26 @@ final class TxHomeInstaller {
         } catch (Throwable t) {
             Logger.logStackTraceWithMessage(LOG_TAG, "falha ao instalar tx-home", t);
             return false;
+        }
+    }
+
+    /** Copia o binario do txd da ABI do aparelho para $PREFIX/bin/txd (se vier no APK). */
+    private static void installTxd(Context ctx, File bin) {
+        try {
+            String[] have = ctx.getAssets().list("txhome/rust");
+            if (have == null) return;
+            for (String abi : Build.SUPPORTED_ABIS) {
+                for (String h : have) {
+                    if (!h.equals(abi)) continue;
+                    File txd = new File(bin, "txd");
+                    if (txd.exists()) txd.delete(); // evita "text file busy" se estiver rodando
+                    copyAsset(ctx, "txhome/rust/" + abi + "/txd", txd);
+                    Os.chmod(txd.getAbsolutePath(), 0700);
+                    return;
+                }
+            }
+        } catch (Throwable t) {
+            Logger.logStackTraceWithMessage(LOG_TAG, "falha ao instalar o txd (seguindo sem ele)", t);
         }
     }
 

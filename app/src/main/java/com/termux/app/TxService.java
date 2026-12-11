@@ -49,6 +49,8 @@ public final class TxService extends Service implements AppShell.AppShellClient 
     private static final long CHECK_MS = 10_000;
     /** Tempo para o X subir depois de lancado, antes de considerar falha. */
     private static final long BOOT_GRACE_MS = 25_000;
+    /** Tempo minimo entre duas tentativas de subir o txd. */
+    private static final long TXD_GRACE_MS = 15_000;
     /** Depois de varias falhas seguidas, vigia mais devagar. */
     private static final int FAILURES_BEFORE_BACKOFF = 5;
     private static final long BACKOFF_CHECK_MS = 60_000;
@@ -58,6 +60,7 @@ public final class TxService extends Service implements AppShell.AppShellClient 
 
     private boolean mPrepared;       // so mexe no mHandler thread
     private long mLastLaunchMs;      // idem
+    private long mLastTxdLaunchMs;   // idem
     private int mFailures;           // idem
     private volatile boolean mStopping;
     private final Runnable mTick = this::tick;
@@ -150,7 +153,55 @@ public final class TxService extends Service implements AppShell.AppShellClient 
             mPrepared = TxHomeInstaller.install(this);
         }
 
+        superviseTxd();
+
         mHandler.postDelayed(mTick, next);
+    }
+
+    // ---------------------------------------------------------------- txd (Android como arquivos)
+
+    private static File txdBinary() {
+        return new File(TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH, "txd");
+    }
+
+    private static File txdSocket() {
+        return new File(TermuxConstants.TERMUX_PREFIX_DIR_PATH + "/var/android/.txd.sock");
+    }
+
+    /** O txd esta vivo se o socket de controle aceita conexao. */
+    private boolean isTxdAlive() {
+        File socket = txdSocket();
+        if (!socket.exists()) return false;
+        LocalSocket s = new LocalSocket();
+        try {
+            s.connect(new LocalSocketAddress(socket.getAbsolutePath(), LocalSocketAddress.Namespace.FILESYSTEM));
+            return true;
+        } catch (Exception e) {
+            return false;
+        } finally {
+            try { s.close(); } catch (Exception ignored) { }
+        }
+    }
+
+    /** Sobe o txd se ele existir no APK e nao estiver rodando. */
+    private void superviseTxd() {
+        if (!txdBinary().canExecute()) return;
+        if (isTxdAlive()) return;
+        long now = System.currentTimeMillis();
+        if (now - mLastTxdLaunchMs < TXD_GRACE_MS) return;
+        mLastTxdLaunchMs = now;
+
+        ExecutionCommand cmd = new ExecutionCommand(TermuxShellManager.getNextShellId(),
+                txdBinary().getAbsolutePath(), new String[]{"run"},
+                null, TermuxConstants.TERMUX_HOME_DIR_PATH, Runner.APP_SHELL.getName(), false);
+        cmd.commandLabel = "txd";
+        cmd.setShellCommandShellEnvironment = true;
+
+        AppShell shell = AppShell.execute(this, cmd, this, new TermuxShellEnvironment(), null, false);
+        if (shell == null)
+            Logger.logError(LOG_TAG, "falha ao executar o txd");
+        else
+            Logger.logInfo(LOG_TAG, "txd lancado");
     }
 
     /** O X esta de pe se o socket existe E aceita conexao (socket velho recusa). */
@@ -213,7 +264,7 @@ public final class TxService extends Service implements AppShell.AppShellClient 
         if (appShell == null) return;
         Integer exit = appShell.getExecutionCommand().resultData.exitCode;
         if (exit != null && exit != 0)
-            Logger.logWarn(LOG_TAG, "tx-start saiu com codigo " + exit);
+            Logger.logWarn(LOG_TAG, appShell.getExecutionCommand().commandLabel + " saiu com codigo " + exit);
     }
 
     // ---------------------------------------------------------------- notificacao
