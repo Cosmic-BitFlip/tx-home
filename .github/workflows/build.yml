@@ -13,6 +13,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 120
     env:
+      # txd (Rust) is part of the APK: a compile error must fail the build.
+      TX_REQUIRE_TXD: "1"
       # Signing key (repository secrets). Without them the APK is signed with a throwaway key
       # and no release is published.
       KS_B64: ${{ secrets.TX_KEYSTORE_B64 }}
@@ -35,11 +37,8 @@ jobs:
           rustup default stable
           rustup target add aarch64-linux-android
 
-      # Compila e testa o txd no runner. Informativo: se falhar, o APK ainda e gerado
-      # (sem o txd) e o erro aparece aqui, isolado. Troque por TX_REQUIRE_TXD=1 no env
-      # do job quando o txd estiver estavel para tornar a falha fatal.
+      # Compiles and tests txd on the runner (the APK build compiles it again for Android).
       - name: Testar o txd (cargo test)
-        continue-on-error: true
         working-directory: txd
         run: cargo test
 

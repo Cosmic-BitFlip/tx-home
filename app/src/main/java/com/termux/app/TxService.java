@@ -39,6 +39,7 @@ import java.io.File;
 public final class TxService extends Service implements AppShell.AppShellClient {
 
     static final String ACTION_START = "com.termux.app.action.TX_START";
+    static final String EXTRA_DESKTOP = "desktop";
     static final String ACTION_STOP = "com.termux.app.action.TX_STOP";
 
     private static final String LOG_TAG = "TxService";
@@ -46,7 +47,7 @@ public final class TxService extends Service implements AppShell.AppShellClient 
     private static final int NOTIFICATION_ID = 1338;
 
     /** Intervalo entre verificacoes do X. */
-    private static final long CHECK_MS = 10_000;
+    private static final long CHECK_MS = 3_000;
     /** Tempo para o X subir depois de lancado, antes de considerar falha. */
     private static final long BOOT_GRACE_MS = 25_000;
     /** Tempo minimo entre duas tentativas de subir o txd. */
@@ -65,8 +66,32 @@ public final class TxService extends Service implements AppShell.AppShellClient 
     private long mLastTxdLaunchMs;   // idem
     private int mFailures;           // idem
     private volatile boolean mStopping;
+    /** true depois que alguem pediu o desktop (Home); so entao o X e vigiado. */
+    private volatile boolean mWantDesktop;
+    private volatile String mLastNote = "";
     private final Runnable mTick = this::tick;
     private final Runnable mBeat = this::beat;
+
+    /** Inicia o servico (idempotente). desktop=true tambem sobe e vigia o servidor X. */
+    public static void start(Context ctx, boolean desktop) {
+        try {
+            Intent i = new Intent(ctx, TxService.class).setAction(ACTION_START).putExtra(EXTRA_DESKTOP, desktop);
+            if (Build.VERSION.SDK_INT >= 26) ctx.startForegroundService(i); else ctx.startService(i);
+        } catch (Exception e) {
+            Logger.logStackTraceWithMessage(LOG_TAG, "falha ao iniciar o TxService", e);
+        }
+    }
+
+    /**
+     * Boot e atualizacao do app: sobe a ponte rapida e o txd, mas NAO o desktop (pesado).
+     * Opcoes em ~/.tx-home/: "no-autostart" desliga tudo; "autostart-desktop" sobe o X junto.
+     */
+    public static void startInBackground(Context ctx) {
+        File dir = new File(TermuxConstants.TERMUX_HOME_DIR_PATH, ".tx-home");
+        if (!TxHomeInstaller.isBootstrapInstalled() || !new File(dir, "setup-done").exists()) return;
+        if (new File(dir, "no-autostart").exists()) return;
+        start(ctx, new File(dir, "autostart-desktop").exists());
+    }
 
     @Override
     public void onCreate() {
@@ -75,7 +100,7 @@ public final class TxService extends Service implements AppShell.AppShellClient 
         mThread.start();
         mHandler = new Handler(mThread.getLooper());
         setupNotificationChannel();
-        startForeground(NOTIFICATION_ID, buildNotification("iniciando..."));
+        startForeground(NOTIFICATION_ID, buildNotification("ponte ativa"));
         mHandler.post(mBeat);
     }
 
@@ -93,9 +118,12 @@ public final class TxService extends Service implements AppShell.AppShellClient 
             return START_NOT_STICKY;
         }
 
+        final boolean desktop = intent != null && intent.getBooleanExtra(EXTRA_DESKTOP, false);
+        if (desktop) mWantDesktop = true;
+
         // reforca o primeiro plano (startForegroundService exige startForeground a cada start)
-        startForeground(NOTIFICATION_ID, buildNotification("desktop ativo"));
-        mHandler.post(this::onStartRequested);
+        startForeground(NOTIFICATION_ID, buildNotification(mLastNote.isEmpty() ? "ponte ativa" : mLastNote));
+        mHandler.post(() -> onStartRequested(desktop));
         return START_STICKY;
     }
 
@@ -115,7 +143,7 @@ public final class TxService extends Service implements AppShell.AppShellClient 
 
     // ---------------------------------------------------------------- worker thread
 
-    private void onStartRequested() {
+    private void onStartRequested(boolean desktop) {
         if (mStopping) return;
 
         if (!TxHomeInstaller.isBootstrapInstalled()) {
@@ -128,40 +156,48 @@ public final class TxService extends Service implements AppShell.AppShellClient 
         if (!mPrepared) {
             mPrepared = TxHomeInstaller.install(this);
         }
-        // a cada Home: mantem os atalhos .desktop em dia (e idempotente)
-        DesktopSync.syncAsync(getApplicationContext());
+        // a cada pedido de desktop: mantem os atalhos .desktop em dia (e idempotente)
+        if (desktop) DesktopSync.syncAsync(getApplicationContext());
 
         mHandler.removeCallbacks(mTick);
         tick();
     }
 
-    /** Verifica o X; relanca se caiu. Reagenda a si mesmo. */
+    /** Vigia o txd e (se pedido) o X; relanca o que caiu. Reagenda a si mesmo. */
     private void tick() {
         if (mStopping) return;
 
         long next = CHECK_MS;
-        if (TxHomeInstaller.isBootstrapInstalled() && mPrepared) {
-            if (isXAlive()) {
-                if (mFailures != 0) Logger.logInfo(LOG_TAG, "X voltou depois de " + mFailures + " falha(s)");
-                mFailures = 0;
-                updateNotification("desktop ativo");
-            } else if (System.currentTimeMillis() - mLastLaunchMs > BOOT_GRACE_MS) {
-                if (mLastLaunchMs != 0) mFailures++;
-                launchStartScript();
-                if (mFailures >= FAILURES_BEFORE_BACKOFF) {
-                    updateNotification("X nao sobe - veja ~/.tx-home/start.log");
-                    next = BACKOFF_CHECK_MS;
-                } else {
-                    updateNotification(mLastLaunchMs != 0 && mFailures > 0 ? "reiniciando o X..." : "iniciando o X...");
-                }
-            }
-        } else if (TxHomeInstaller.isBootstrapInstalled()) {
-            mPrepared = TxHomeInstaller.install(this);
+        if (TxHomeInstaller.isBootstrapInstalled()) {
+            if (!mPrepared) mPrepared = TxHomeInstaller.install(this);
+            if (mPrepared && mWantDesktop) next = superviseX();
+            else updateNotification("ponte ativa");
         }
-
         superviseTxd();
 
         mHandler.postDelayed(mTick, next);
+    }
+
+    /** Garante o servidor X de pe. Devolve o atraso ate a proxima verificacao. */
+    private long superviseX() {
+        if (isXAlive()) {
+            if (mFailures != 0) Logger.logInfo(LOG_TAG, "X voltou depois de " + mFailures + " falha(s)");
+            mFailures = 0;
+            updateNotification("desktop ativo");
+            return CHECK_MS;
+        }
+        if (System.currentTimeMillis() - mLastLaunchMs <= BOOT_GRACE_MS) {
+            return CHECK_MS; // ainda dando tempo para o X subir
+        }
+
+        if (mLastLaunchMs != 0) mFailures++;
+        launchStartScript();
+        if (mFailures >= FAILURES_BEFORE_BACKOFF) {
+            updateNotification("X nao sobe - veja ~/.tx-home/start.log");
+            return BACKOFF_CHECK_MS;
+        }
+        updateNotification(mFailures > 0 ? "reiniciando o X..." : "iniciando o X...");
+        return CHECK_MS;
     }
 
     // ---------------------------------------------------------------- heartbeat
@@ -329,6 +365,8 @@ public final class TxService extends Service implements AppShell.AppShellClient 
     }
 
     private void updateNotification(String text) {
+        if (text.equals(mLastNote)) return;
+        mLastNote = text;
         NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
         if (nm != null) nm.notify(NOTIFICATION_ID, buildNotification(text));
     }
