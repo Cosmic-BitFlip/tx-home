@@ -76,6 +76,7 @@ final class TxHomeInstaller {
 
             // 6) txd (daemon Rust): opcional, so existe se o build conseguiu compila-lo
             installTxd(ctx, bin);
+            installTxprobe(ctx, bin);
 
             new File(PREFIX, "tmp").mkdirs();
             writeText(stampFile, stamp, 0600);
@@ -84,6 +85,19 @@ final class TxHomeInstaller {
         } catch (Throwable t) {
             Logger.logStackTraceWithMessage(LOG_TAG, "falha ao instalar tx-home", t);
             return false;
+        }
+    }
+
+    /** Instala a sonda de GPU (txprobe) em $PREFIX/bin; opcional, nunca derruba a instalacao. */
+    private static void installTxprobe(Context ctx, File bin) {
+        try {
+            String abi = pickAbi(ctx);
+            File probe = new File(bin, "txprobe");
+            if (probe.exists()) probe.delete();
+            copyAsset(ctx, "txhome/native/" + abi + "/txprobe", probe);
+            Os.chmod(probe.getAbsolutePath(), 0700);
+        } catch (Throwable t) {
+            Logger.logStackTraceWithMessage(LOG_TAG, "falha ao instalar o txprobe (seguindo sem ele)", t);
         }
     }
 

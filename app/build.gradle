@@ -277,8 +277,10 @@ tasks.register('buildTxLoader') {
 
 tasks.register('buildTxApi') {
     def srcDir = file('src/main/cpp/termux-api')
+    def probeDir = file('src/main/cpp/txprobe')
     def outDir = txAssets.map { it.dir("txhome/native") }
     inputs.dir(srcDir)
+    inputs.dir(probeDir)
     outputs.dir(outDir)
     doLast {
         def sdk = System.getenv('ANDROID_HOME') ?: System.getenv('ANDROID_SDK_ROOT')
@@ -294,6 +296,14 @@ tasks.register('buildTxApi') {
             def proc = new ProcessBuilder(cmd).redirectErrorStream(true).start()
             def text = proc.inputStream.text
             if (proc.waitFor() != 0) throw new GradleException("clang falhou para $abi:\n$text")
+
+            // txprobe: sonda de GPU/buffers (so usa dlopen; nao liga com nenhuma lib de GPU)
+            def probe = new File(outDir.get().asFile, "$abi/txprobe")
+            def pcmd = [new File(bin, "${triple}24-clang").absolutePath, '-O2', '-fPIE', '-pie', '-o', probe.absolutePath,
+                        new File(probeDir, 'txprobe.c').absolutePath, '-ldl']
+            def pproc = new ProcessBuilder(pcmd).redirectErrorStream(true).start()
+            def ptext = pproc.inputStream.text
+            if (pproc.waitFor() != 0) throw new GradleException("clang falhou (txprobe) para $abi:\n$ptext")
         }
     }
 }
