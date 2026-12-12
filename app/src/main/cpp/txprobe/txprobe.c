@@ -20,6 +20,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -88,7 +89,7 @@ static int has_tok(const char *list, const char *tok) {
 static struct {
     int gles3, ahb_alloc, ahb_scanout, egl_from_ahb, render_ahb, dmabuf_fd, dmabuf_import,
         dmabuf_shared, native_fence, vk, vk_ahb, vk_dmabuf, vk_modifiers, node_dri, node_mali,
-        node_kgsl, dma_heap;
+        node_kgsl, dma_heap, dma_heap_alloc;
 } cap;
 
 // ------------------------------------------------------------------ sistema
@@ -230,6 +231,57 @@ static void probe_drm(void) {
         else IN("cap %-26s indisponivel (%s)", caps[i].n, strerror(errno));
     }
     close(fd);
+}
+
+
+// ------------------------------------------------------------------ dma-heap
+
+struct tx_dma_heap_alloc { uint64_t len; uint32_t fd; uint32_t fd_flags; uint64_t heap_flags; };
+#define TX_DMA_HEAP_IOCTL_ALLOC _IOWR('H', 0x0, struct tx_dma_heap_alloc)
+
+// Alocar em dma-heap so exige abrir o no com O_RDONLY e chamar o ioctl.
+static void probe_dma_heap(void) {
+    sec("DMA-BUF HEAP (alocacao direta de dmabuf)");
+    static const char *const heaps[] = {"system", "system-uncached", "mtk_mm", "mtk_mm-uncached", NULL};
+    for (int i = 0; heaps[i]; i++) {
+        char path[96];
+        snprintf(path, sizeof path, "/dev/dma_heap/%s", heaps[i]);
+        g_step = "dma_heap open";
+        int hfd = open(path, O_RDONLY | O_CLOEXEC);
+        if (hfd < 0) {
+            NA("%-16s open(O_RDONLY): %s", heaps[i], strerror(errno));
+            continue;
+        }
+        struct tx_dma_heap_alloc a;
+        memset(&a, 0, sizeof a);
+        a.len = 4u << 20;
+        a.fd_flags = O_RDWR | O_CLOEXEC;
+        g_step = "DMA_HEAP_IOCTL_ALLOC";
+        if (ioctl(hfd, TX_DMA_HEAP_IOCTL_ALLOC, &a) != 0) {
+            NO("%-16s ALLOC: %s", heaps[i], strerror(errno));
+            close(hfd);
+            continue;
+        }
+        int bfd = (int)a.fd;
+        char link[128] = "", p2[64];
+        snprintf(p2, sizeof p2, "/proc/self/fd/%d", bfd);
+        ssize_t n = readlink(p2, link, sizeof link - 1);
+        link[n > 0 ? n : 0] = 0;
+        g_step = "dma_heap mmap";
+        void *m = mmap(NULL, a.len, PROT_READ | PROT_WRITE, MAP_SHARED, bfd, 0);
+        int rw = 0;
+        if (m != MAP_FAILED) {
+            volatile uint32_t *w = (volatile uint32_t *)m;
+            w[0] = 0xC0FFEE11u;
+            rw = w[0] == 0xC0FFEE11u;
+            munmap(m, a.len);
+        }
+        row(rw ? " OK " : "FAIL", "%-16s aloca 4 MB (%s); mmap rw %s", heaps[i], link[0] ? link : "?",
+            rw ? "ok" : "falhou");
+        if (rw && i < 2) cap.dma_heap_alloc = 1;
+        close(bfd);
+        close(hfd);
+    }
 }
 
 // ------------------------------------------------------------------ AHardwareBuffer
@@ -726,7 +778,7 @@ static void probe_egl_buffers(void) {
         }
     }
 
-    // T3: native handle -> fd dmabuf
+    // T3: native handle -> procura qual dos fds e de fato um dmabuf (o handle pode ter varios)
     int fd = -1;
     g_step = "native handle";
     if (!ahb.get_handle) {
@@ -736,17 +788,22 @@ static void probe_egl_buffers(void) {
         if (!h || h->numFds < 1) {
             NO("native handle sem fd");
         } else {
-            fd = h->data[0];
-            char link[128] = "", path[64];
-            snprintf(path, sizeof path, "/proc/self/fd/%d", fd);
-            ssize_t n = readlink(path, link, sizeof link - 1);
-            if (n > 0) link[n] = 0;
-            off_t size = lseek(fd, 0, SEEK_END);
-            lseek(fd, 0, SEEK_SET);
-            int isdma = strstr(link, "dmabuf") != NULL;
-            row(isdma ? " OK " : "FAIL", "fd do native handle: %d -> %s (tamanho %lld, %d fd, %d ints)",
-                fd, n > 0 ? link : "?", (long long)size, h->numFds, h->numInts);
-            if (isdma) cap.dmabuf_fd = 1;
+            IN("native handle: %d fds, %d ints", h->numFds, h->numInts);
+            for (int i = 0; i < h->numFds; i++) {
+                int f = h->data[i];
+                char link[128] = "", path[64];
+                snprintf(path, sizeof path, "/proc/self/fd/%d", f);
+                ssize_t n = readlink(path, link, sizeof link - 1);
+                link[n > 0 ? n : 0] = 0;
+                off_t size = lseek(f, 0, SEEK_END);
+                if (size >= 0) lseek(f, 0, SEEK_SET);
+                int isdma = strstr(link, "dmabuf") != NULL;
+                IN("  fd[%d]=%d -> %s (tamanho %lld)%s", i, f, link[0] ? link : "?",
+                   (long long)size, isdma ? "  <- dmabuf" : "");
+                if (isdma && fd < 0) fd = f;
+            }
+            if (fd >= 0) { OK("fd dmabuf encontrado no handle: %d", fd); cap.dmabuf_fd = 1; }
+            else NO("nenhum dos %d fds do handle e dmabuf", h->numFds);
         }
     }
 
@@ -946,7 +1003,8 @@ static void summary(void) {
     need("buffer com flag de scanout (overlay)", cap.ahb_scanout, "sem plano de hardware");
     need("AHB -> EGLImage", cap.egl_from_ahb, "sem EGL_ANDROID_image_native_buffer");
     need("GPU renderiza em AHB", cap.render_ahb, "FBO/AHB nao funciona");
-    need("AHB exporta fd dmabuf", cap.dmabuf_fd, "sem getNativeHandle ou fd nao-dmabuf");
+    need("AHB exporta fd dmabuf", cap.dmabuf_fd, "nenhum fd do handle e dmabuf");
+    need("dma-heap aloca dmabuf de verdade", cap.dma_heap_alloc, "sem permissao ou SELinux");
     need("EGL importa dmabuf", cap.dmabuf_import, "sem image_dma_buf_import");
     need("dmabuf e AHB compartilham memoria", cap.dmabuf_shared, "importacao nao e zero-copy");
     need("native fence (sync explicito)", cap.native_fence, "sem native_fence_sync");
@@ -978,6 +1036,7 @@ int main(int argc, char **argv) {
 
     probe_system();
     probe_drm();
+    probe_dma_heap();
     sec("LIBNATIVEWINDOW");
     int have_ahb = ahb_load();
     if (have_ahb) probe_ahb_matrix();
