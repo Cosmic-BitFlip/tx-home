@@ -18,4 +18,7 @@ final class Presenter {
 
     /** acao: 0 down, 1 up, 2 move. */
     static native void touch(int action, int id, int x, int y);
+
+    /** tecla: down 1/0, keyCode do Android, metaState. */
+    static native void key(int down, int code, int meta);
 }

@@ -32,7 +32,7 @@
 
 #define MAGIC 0x31575854u /* "TXW1" */
 #define MAXBUF 8
-enum { M_HELLO = 0, M_BUFFER = 1, M_FRAME = 2, M_TOUCH = 3 };
+enum { M_HELLO = 0, M_BUFFER = 1, M_FRAME = 2, M_TOUCH = 3, M_KEY = 4 };
 
 typedef struct {
     uint32_t magic, type, a, b;
@@ -262,6 +262,15 @@ JNIEXPORT void JNICALL Java_com_termux_wayland_Presenter_touch(JNIEnv *env, jcla
     (void)env;
     (void)cls;
     Msg m = {MAGIC, M_TOUCH, (uint32_t)action | ((uint32_t)id << 8), (uint32_t)x | ((uint32_t)y << 16)};
+    pthread_mutex_lock(&mu);
+    if (S.cli >= 0) send(S.cli, &m, sizeof m, MSG_NOSIGNAL | MSG_DONTWAIT);
+    pthread_mutex_unlock(&mu);
+}
+
+JNIEXPORT void JNICALL Java_com_termux_wayland_Presenter_key(JNIEnv *env, jclass cls, jint down, jint code, jint meta) {
+    (void)env;
+    (void)cls;
+    Msg m = {MAGIC, M_KEY, ((uint32_t)code & 0xffff) | ((uint32_t)(down ? 1 : 0) << 16), (uint32_t)meta};
     pthread_mutex_lock(&mu);
     if (S.cli >= 0) send(S.cli, &m, sizeof m, MSG_NOSIGNAL | MSG_DONTWAIT);
     pthread_mutex_unlock(&mu);

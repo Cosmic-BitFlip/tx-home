@@ -156,6 +156,17 @@ public class WaylandActivity extends Activity implements SurfaceHolder.Callback 
                 .build());
     }
 
+    @Override
+    public boolean dispatchKeyEvent(android.view.KeyEvent e) {
+        int c = e.getKeyCode();
+        if (c == android.view.KeyEvent.KEYCODE_BACK || c == android.view.KeyEvent.KEYCODE_VOLUME_UP
+                || c == android.view.KeyEvent.KEYCODE_VOLUME_DOWN || c == android.view.KeyEvent.KEYCODE_POWER)
+            return super.dispatchKeyEvent(e);
+        if (e.getAction() == android.view.KeyEvent.ACTION_MULTIPLE) return true;
+        Presenter.key(e.getAction() == android.view.KeyEvent.ACTION_DOWN ? 1 : 0, c, e.getMetaState());
+        return true;
+    }
+
     private void sendTouch(MotionEvent e) {
         int action = e.getActionMasked();
         boolean down = action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN;

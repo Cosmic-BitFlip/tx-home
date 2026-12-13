@@ -1,0 +1,7 @@
+#!/data/data/com.termux/files/usr/bin/bash
+# Roda o mango direto no host do tx-home (sem aninhar). Variaveis: TXWL_HZ=90 p/ tela de 90Hz.
+export LD_LIBRARY_PATH="$PREFIX/lib/txwl${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export WLR_BACKENDS=tgui WLR_RENDERER=gles2
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-$TMPDIR}"
+export XDG_SESSION_TYPE=wayland
+exec mango "$@"
