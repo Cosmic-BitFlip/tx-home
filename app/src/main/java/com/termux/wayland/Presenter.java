@@ -13,5 +13,9 @@ final class Presenter {
     /** Abre o socket e passa a apresentar os quadros recebidos na surface (w x h pixels). */
     static native boolean start(Surface surface, String socketPath, int w, int h);
 
+    /** Solta a surface; o socket e o cliente continuam vivos. */
     static native void stop();
+
+    /** acao: 0 down, 1 up, 2 move. */
+    static native void touch(int action, int id, int x, int y);
 }

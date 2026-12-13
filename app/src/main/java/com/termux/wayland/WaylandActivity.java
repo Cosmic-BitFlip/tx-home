@@ -3,6 +3,7 @@ package com.termux.wayland;
 import android.app.Activity;
 import android.os.Build;
 import android.os.Bundle;
+import android.view.MotionEvent;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
 import android.view.View;
@@ -34,8 +35,26 @@ public class WaylandActivity extends Activity implements SurfaceHolder.Callback 
         }
         SurfaceView view = new SurfaceView(this);
         view.getHolder().addCallback(this);
+        view.setOnTouchListener((v, e) -> {
+            sendTouch(e);
+            return true;
+        });
+        if (Build.VERSION.SDK_INT >= 30) w.setDecorFitsSystemWindows(false);
         setContentView(view);
         hideBars();
+    }
+
+    private static void sendTouch(MotionEvent e) {
+        int action = e.getActionMasked();
+        boolean down = action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN;
+        boolean up = action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_POINTER_UP;
+        boolean all = action == MotionEvent.ACTION_MOVE || action == MotionEvent.ACTION_CANCEL;
+        if (!down && !up && !all) return;
+        int code = down ? 0 : action == MotionEvent.ACTION_MOVE ? 2 : 1;
+        for (int i = 0; i < e.getPointerCount(); i++) {
+            if (!all && i != e.getActionIndex()) continue;
+            Presenter.touch(code, e.getPointerId(i), Math.max(0, (int) e.getX(i)), Math.max(0, (int) e.getY(i)));
+        }
     }
 
     @Override

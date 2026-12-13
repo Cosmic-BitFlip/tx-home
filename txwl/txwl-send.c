@@ -130,11 +130,12 @@ int main(void) {
     }
 
     const char *vs = "attribute vec2 p;void main(){gl_Position=vec4(p,0.,1.);}";
-    const char *fs = "precision mediump float;uniform float t;uniform vec2 r;"
+    const char *fs = "precision mediump float;uniform float t;uniform vec2 r;uniform vec2 d;"
                      "void main(){vec2 u=gl_FragCoord.xy/r;"
                      "float bar=smoothstep(.02,.0,abs(u.x-fract(t*.4)));"
                      "vec3 c=.5+.5*cos(t+u.xyx*vec3(3.,5.,7.)+vec3(0.,2.,4.));"
-                     "gl_FragColor=vec4(mix(c,vec3(1.),bar),1.);}";
+                     "float k=step(distance(gl_FragCoord.xy,d),60.);"
+                     "gl_FragColor=vec4(mix(c,vec3(1.),max(bar,k)),1.);}";
     GLuint v = glCreateShader_(GL_VERTEX_SHADER), f = glCreateShader_(GL_FRAGMENT_SHADER), pr = glCreateProgram_();
     glShaderSource_(v, 1, &vs, 0);
     glCompileShader_(v);
@@ -149,6 +150,8 @@ int main(void) {
     glEnableVertexAttribArray_(pl);
     glVertexAttribPointer_(pl, 2, GL_FLOAT, 0, 0, q);
     glUniform2f_(rl, (float)W, (float)H);
+    GLint dl = glGetUniformLocation_(pr, "d");
+    glUniform2f_(dl, -999.f, -999.f);
 
     const long period = 1000000000L / 60;
     struct timespec t0, next;
@@ -163,6 +166,13 @@ int main(void) {
         double t = (now.tv_sec - t0.tv_sec) + (now.tv_nsec - t0.tv_nsec) / 1e9;
         glBindFramebuffer_(GL_FRAMEBUFFER, fbo[slot]);
         glViewport_(0, 0, W, H);
+        Msg in;
+        while (recv(s, &in, sizeof in, MSG_DONTWAIT) == (ssize_t)sizeof in) {
+            if (in.magic != MAGIC || in.type != 3) continue;
+            unsigned act = in.a & 0xff, id = in.a >> 8, px = in.b & 0xffff, py = in.b >> 16;
+            if (act != 2) printf("%s dedo %u em %u,%u\n", act ? "soltou" : "tocou", id, px, py);
+            if (id == 0) glUniform2f_(dl, act == 1 ? -999.f : (float)px, act == 1 ? -999.f : (float)py);
+        }
         glUniform1f_(tl, (float)t);
         glDrawArrays_(GL_TRIANGLE_STRIP, 0, 4);
         void *sy = csync(d, 0x3144, 0); /* EGL_SYNC_NATIVE_FENCE_ANDROID */

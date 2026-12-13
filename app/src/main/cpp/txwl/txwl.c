@@ -9,6 +9,7 @@
  * Protocolo (16 bytes por mensagem, little endian):
  *   app -> cliente   HELLO  {magic, 0, largura, altura}
  *   cliente -> app   BUFFER {magic, 1, slot, 0}   seguido do handle do AHardwareBuffer
+ *   app -> cliente   TOUCH  {magic, 3, acao | id<<8, x | y<<16}  acao: 0 down, 1 up, 2 move
  *   cliente -> app   FRAME  {magic, 2, slot, tem_fence}   com o fence fd em SCM_RIGHTS
  */
 #include <android/log.h>
@@ -31,7 +32,7 @@
 
 #define MAGIC 0x31575854u /* "TXW1" */
 #define MAXBUF 8
-enum { M_HELLO = 0, M_BUFFER = 1, M_FRAME = 2 };
+enum { M_HELLO = 0, M_BUFFER = 1, M_FRAME = 2, M_TOUCH = 3 };
 
 typedef struct {
     uint32_t magic, type, a, b;
@@ -53,11 +54,12 @@ static struct {
     ANativeWindow *win;
     void *sc;
     void *bufs[MAXBUF];
-    int w, h, shown, running;
+    int w, h, shown, running, cli;
     char path[108];
-    pthread_t th;
-    volatile int stop;
-} S;
+} S = {.cli = -1};
+
+/* protege sc, win, w, h e cli (thread da UI x thread do socket) */
+static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
 
 static int load_api(void) {
     static int tried, ok;
@@ -108,9 +110,10 @@ static int recv_msg(int fd, Msg *m, int *fence) {
     return 0;
 }
 
+/* chamar com mu travado */
 static void present(int slot, int fence) {
-    void *t = A.tx_create();
-    if (!t) {
+    void *t = S.sc ? A.tx_create() : NULL;
+    if (!t) { /* app em segundo plano: descarta o quadro, mas mantem a conexao */
         if (fence >= 0) close(fence);
         return;
     }
@@ -132,15 +135,14 @@ static void release_bufs(void) {
 }
 
 static void session(int c) {
+    pthread_mutex_lock(&mu);
     Msg hello = {MAGIC, M_HELLO, (uint32_t)S.w, (uint32_t)S.h};
-    if (send(c, &hello, sizeof hello, MSG_NOSIGNAL) != (ssize_t)sizeof hello) return;
-    LOGI("cliente conectado (%dx%d)", S.w, S.h);
-    while (!S.stop) {
-        struct pollfd p = {c, POLLIN, 0};
-        int r = poll(&p, 1, 200);
-        if (r < 0 && errno == EINTR) continue;
-        if (r < 0) break;
-        if (r == 0) continue;
+    int ok = send(c, &hello, sizeof hello, MSG_NOSIGNAL) == (ssize_t)sizeof hello;
+    if (ok) S.cli = c;
+    pthread_mutex_unlock(&mu);
+    if (!ok) return;
+    LOGI("cliente conectado (%ux%u)", hello.a, hello.b);
+    for (;;) {
         Msg m;
         int fence;
         if (recv_msg(c, &m, &fence) < 0) break;
@@ -160,7 +162,9 @@ static void session(int c) {
         } else if (m.type == M_FRAME && m.a < MAXBUF && S.bufs[m.a]) {
             int f = m.b ? fence : -1;
             if (!m.b && fence >= 0) close(fence);
+            pthread_mutex_lock(&mu);
             present((int)m.a, f);
+            pthread_mutex_unlock(&mu);
         } else if (fence >= 0) {
             close(fence);
         }
@@ -179,30 +183,29 @@ static void *run(void *arg) {
     if (srv < 0 || bind(srv, (struct sockaddr *)&sa, sizeof sa) < 0 || listen(srv, 1) < 0) {
         LOGE("socket %s: %s", S.path, strerror(errno));
         if (srv >= 0) close(srv);
+        pthread_mutex_lock(&mu);
+        S.running = 0;
+        pthread_mutex_unlock(&mu);
         return NULL;
     }
     LOGI("ouvindo em %s", S.path);
-    while (!S.stop) {
-        struct pollfd p = {srv, POLLIN, 0};
-        if (poll(&p, 1, 200) <= 0) continue;
+    for (;;) { /* vive enquanto o processo do app viver */
         int c = accept(srv, NULL, NULL);
-        if (c < 0) continue;
+        if (c < 0) {
+            usleep(100000);
+            continue;
+        }
         session(c);
+        pthread_mutex_lock(&mu);
+        S.cli = -1;
+        pthread_mutex_unlock(&mu);
         close(c);
         release_bufs();
     }
-    close(srv);
-    unlink(S.path);
-    return NULL;
 }
 
-static void do_stop(void) {
-    if (S.running) {
-        S.stop = 1;
-        pthread_join(S.th, NULL);
-        S.running = 0;
-    }
-    release_bufs();
+/* solta so a tela; socket, cliente e buffers continuam. Chamar com mu travado */
+static void detach(void) {
     if (S.sc) {
         A.sc_release(S.sc);
         S.sc = NULL;
@@ -216,38 +219,50 @@ static void do_stop(void) {
 JNIEXPORT jboolean JNICALL Java_com_termux_wayland_Presenter_start(JNIEnv *env, jclass cls, jobject surface,
                                                                    jstring path, jint w, jint h) {
     (void)cls;
-    do_stop();
     if (!load_api()) return JNI_FALSE;
-    S.win = ANativeWindow_fromSurface(env, surface);
-    if (!S.win) return JNI_FALSE;
-    S.sc = A.sc_create(S.win, "txwl");
-    if (!S.sc) {
-        LOGE("ASurfaceControl_createFromWindow falhou");
-        do_stop();
-        return JNI_FALSE;
-    }
     const char *p = (*env)->GetStringUTFChars(env, path, NULL);
-    if (!p) {
-        do_stop();
-        return JNI_FALSE;
+    if (!p) return JNI_FALSE;
+    pthread_mutex_lock(&mu);
+    detach();
+    int ok = 0;
+    S.win = ANativeWindow_fromSurface(env, surface);
+    if (S.win) S.sc = A.sc_create(S.win, "txwl");
+    if (S.sc) {
+        /* tamanho mudou: derruba o cliente pra ele realocar os buffers */
+        if (S.cli >= 0 && (w != S.w || h != S.h)) shutdown(S.cli, SHUT_RDWR);
+        S.w = w;
+        S.h = h;
+        S.shown = 0;
+        ok = 1;
+        if (!S.running) {
+            pthread_t th;
+            strncpy(S.path, p, sizeof S.path - 1);
+            ok = S.running = pthread_create(&th, NULL, run, NULL) == 0;
+            if (ok) pthread_detach(th);
+        }
+    } else {
+        LOGE("ASurfaceControl_createFromWindow falhou");
+        detach();
     }
-    strncpy(S.path, p, sizeof S.path - 1);
-    S.path[sizeof S.path - 1] = 0;
+    pthread_mutex_unlock(&mu);
     (*env)->ReleaseStringUTFChars(env, path, p);
-    S.w = w;
-    S.h = h;
-    S.shown = 0;
-    S.stop = 0;
-    if (pthread_create(&S.th, NULL, run, NULL) != 0) {
-        do_stop();
-        return JNI_FALSE;
-    }
-    S.running = 1;
-    return JNI_TRUE;
+    return ok ? JNI_TRUE : JNI_FALSE;
 }
 
 JNIEXPORT void JNICALL Java_com_termux_wayland_Presenter_stop(JNIEnv *env, jclass cls) {
     (void)env;
     (void)cls;
-    do_stop();
+    pthread_mutex_lock(&mu);
+    detach();
+    pthread_mutex_unlock(&mu);
+}
+
+JNIEXPORT void JNICALL Java_com_termux_wayland_Presenter_touch(JNIEnv *env, jclass cls, jint action, jint id,
+                                                               jint x, jint y) {
+    (void)env;
+    (void)cls;
+    Msg m = {MAGIC, M_TOUCH, (uint32_t)action | ((uint32_t)id << 8), (uint32_t)x | ((uint32_t)y << 16)};
+    pthread_mutex_lock(&mu);
+    if (S.cli >= 0) send(S.cli, &m, sizeof m, MSG_NOSIGNAL | MSG_DONTWAIT);
+    pthread_mutex_unlock(&mu);
 }
