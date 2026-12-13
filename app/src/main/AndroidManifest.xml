@@ -293,6 +293,15 @@
             <intent-filter tools:node="removeAll" />
         </activity>
 
+        <!-- Tela do modo Wayland (txwl): a Home abre ela quando ~/.tx-home/session contem "wayland" -->
+        <activity
+            android:name="com.termux.wayland.WaylandActivity"
+            android:exported="false"
+            android:launchMode="singleTask"
+            android:excludeFromRecents="true"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode|density|fontScale"
+            android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen" />
+
         <!-- tx-home: Termux:API embutido -->
 
 

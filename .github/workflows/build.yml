@@ -2,7 +2,7 @@ name: Build
 
 on:
   push:
-    branches: [ main, master ]
+    branches: [ main, master, wayland ]
   workflow_dispatch:
 
 permissions:
@@ -93,12 +93,15 @@ jobs:
           path: app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
 
-      - name: Publish release (latest)
+      - name: Publish release
         if: env.KS_B64 != ''
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          # main publica "latest"; as outras branches publicam "latest-<branch>" (nao mexe no do main)
+          TAG=latest
+          [ "$GITHUB_REF_NAME" = main ] || TAG="latest-$GITHUB_REF_NAME"
           cp "$(ls app/build/outputs/apk/debug/*.apk | head -n1)" tx-home.apk
-          gh release delete latest --yes --cleanup-tag || true
-          gh release create latest tx-home.apk --prerelease --target "$GITHUB_SHA" \
-            --title "tx-home (latest build)" --notes "Automatic build of commit $GITHUB_SHA."
+          gh release delete "$TAG" --yes --cleanup-tag || true
+          gh release create "$TAG" tx-home.apk --prerelease --target "$GITHUB_SHA" \
+            --title "tx-home ($TAG build)" --notes "Automatic build of commit $GITHUB_SHA."
