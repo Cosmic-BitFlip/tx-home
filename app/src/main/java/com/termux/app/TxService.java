@@ -160,6 +160,11 @@ public final class TxService extends Service implements AppShell.AppShellClient 
         if (desktop) DesktopSync.syncAsync(getApplicationContext());
 
         mHandler.removeCallbacks(mTick);
+
+        if (desktop) {
+            new File(TermuxConstants.TERMUX_HOME_DIR_PATH, ".tx-home/wayland-stopped").delete();
+            mFailures = 0;
+        }
         tick();
     }
 
@@ -170,7 +175,8 @@ public final class TxService extends Service implements AppShell.AppShellClient 
         long next = CHECK_MS;
         if (TxHomeInstaller.isBootstrapInstalled()) {
             if (!mPrepared) mPrepared = TxHomeInstaller.install(this);
-            if (mPrepared && mWantDesktop) next = superviseX();
+            if (mPrepared && mWantDesktop)
+            next = HomeActivity.isWaylandSession() ? superviseWayland() : superviseX();
             else updateNotification("ponte ativa");
         }
         superviseTxd();
@@ -198,6 +204,60 @@ public final class TxService extends Service implements AppShell.AppShellClient 
         }
         updateNotification(mFailures > 0 ? "reiniciando o X..." : "iniciando o X...");
         return CHECK_MS;
+    }
+
+    /** Garante o mango de pe (modo Wayland). */
+    private long superviseWayland() {
+        if (isMangoAlive()) {
+            mFailures = 0;
+            updateNotification("desktop ativo");
+            return CHECK_MS;
+        }
+        if (new File(TermuxConstants.TERMUX_HOME_DIR_PATH, ".tx-home/wayland-stopped").exists()) {
+            updateNotification("desktop parado");
+            return CHECK_MS;
+        }
+        if (System.currentTimeMillis() - mLastLaunchMs <= BOOT_GRACE_MS) return CHECK_MS;
+
+        if (mLastLaunchMs != 0) mFailures++;
+        launchWayland();
+        if (mFailures >= FAILURES_BEFORE_BACKOFF) {
+            updateNotification("mango nao sobe - veja ~/.tx-home/start.log");
+            return BACKOFF_CHECK_MS;
+        }
+        updateNotification("iniciando o mango...");
+        return CHECK_MS;
+    }
+
+    private boolean isMangoAlive() {
+        File[] files = new File(TermuxConstants.TERMUX_TMP_PREFIX_DIR_PATH).listFiles();
+        if (files == null) return false;
+        for (File f : files) {
+            if (!f.getName().startsWith("mango-") || !f.getName().endsWith(".sock")) continue;
+            LocalSocket s = new LocalSocket();
+            try {
+                s.connect(new LocalSocketAddress(f.getAbsolutePath(), LocalSocketAddress.Namespace.FILESYSTEM));
+                return true;
+            } catch (Exception ignored) {
+                // socket velho
+            } finally {
+                try { s.close(); } catch (Exception ignored) { }
+            }
+        }
+        return false;
+    }
+
+    private void launchWayland() {
+        mLastLaunchMs = System.currentTimeMillis();
+        ExecutionCommand cmd = new ExecutionCommand(TermuxShellManager.getNextShellId(),
+                TermuxConstants.TERMUX_BIN_PREFIX_DIR_PATH + "/bash",
+                new String[]{"-c",
+                        "mkdir -p \"$HOME/.tx-home\"; TXWAIT_SECS=20 \"$HOME/.local/bin/tx-wayland\" >>\"$HOME/.tx-home/start.log\" 2>&1"},
+                null, TermuxConstants.TERMUX_HOME_DIR_PATH, Runner.APP_SHELL.getName(), false);
+        cmd.commandLabel = "tx-wayland";
+        cmd.setShellCommandShellEnvironment = true;
+        if (AppShell.execute(this, cmd, this, new TermuxShellEnvironment(), null, false) == null)
+            Logger.logError(LOG_TAG, "falha ao executar tx-wayland");
     }
 
     // ---------------------------------------------------------------- heartbeat
@@ -347,7 +407,8 @@ public final class TxService extends Service implements AppShell.AppShellClient 
     }
 
     private Notification buildNotification(String text) {
-        Intent open = new Intent(this, com.termux.x11.MainActivity.class)
+        Intent open = new Intent(this, HomeActivity.isWaylandSession()
+                ? com.termux.wayland.WaylandActivity.class : com.termux.x11.MainActivity.class)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT);
         int piFlags = PendingIntent.FLAG_UPDATE_CURRENT | (Build.VERSION.SDK_INT >= 23 ? PendingIntent.FLAG_IMMUTABLE : 0);
         PendingIntent pi = PendingIntent.getActivity(this, 0, open, piFlags);

@@ -13,8 +13,9 @@ import java.io.FileReader;
 /**
  * Home do aparelho. Sem UI propria:
  *  - sem bootstrap ou sem setup feito: abre o terminal (o profile.d roda tx-home-setup);
- *  - caso contrario: pede ao TxService (dono do X) que garanta o desktop de pe e traz o X11 pra frente.
- *  - com "wayland" em ~/.tx-home/session: abre a tela Wayland (WaylandActivity) e o TxService so
+ *  - caso contrario: pede ao TxService que garanta o desktop. No Wayland, o TxService
+ *    também inicia e vigia o mango (evita tela preta após reboot).
+ *  - com "wayland" em ~/.tx-home/session: abre a tela Wayland (WaylandActivity) e o TxService
  *    cuida da ponte e do txd, sem subir o X. Sem o arquivo (ou com "x11") nada muda.
  */
 public class HomeActivity extends Activity {
@@ -30,7 +31,7 @@ public class HomeActivity extends Activity {
             startActivity(new Intent(this, TermuxActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
         } else {
             boolean wayland = isWaylandSession();
-            TxService.start(this, !wayland);
+            TxService.start(this, true);
             Class<?> screen = wayland ? com.termux.wayland.WaylandActivity.class : com.termux.x11.MainActivity.class;
             startActivity(new Intent(this, screen)
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_REORDER_TO_FRONT));
@@ -39,7 +40,7 @@ public class HomeActivity extends Activity {
     }
 
     /** Sessao escolhida em ~/.tx-home/session: "wayland" ou (padrao) "x11". */
-    private static boolean isWaylandSession() {
+    static boolean isWaylandSession() {
         File f = new File(TermuxConstants.TERMUX_HOME_DIR_PATH, ".tx-home/session");
         try (BufferedReader r = new BufferedReader(new FileReader(f))) {
             String line = r.readLine();
