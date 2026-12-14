@@ -1,0 +1,227 @@
+package com.termux.wayland;
+
+import android.os.Handler;
+import android.os.Looper;
+import android.util.Log;
+import android.view.MotionEvent;
+import android.view.View;
+import android.view.ViewConfiguration;
+
+/**
+ * P3/P4/P8: traduz o toque conforme o modo.
+ * direct: cada dedo vira wl_touch (precisa do libtxshim no compositor).
+ * simulated: ponteiro absoluto (dragScroll = arrastar rola, com inercia).
+ * trackpad: cursor relativo, toque = clique, dois dedos = scroll / clique direito.
+ */
+final class TouchRouter {
+    private static final int DOWN = 0, UP = 1, MOVE = 2;
+    private static final int NATIVE = 0x800000; /* vira o bit 31 do campo a */
+    private static final int M_KEY = 4, M_SCROLL = 5;
+
+    String mode = "direct";
+    boolean dragScroll, shim, directOk, debug;
+    String fifo;
+    int bufW, bufH;
+    private float cx = -1, cy = -1;
+
+    private final Handler h = new Handler(Looper.getMainLooper());
+    private float sx0, sy0, lx, ly, vx, vy;
+    private long t0, lt;
+    private int fingers;
+    private boolean moved, dragging;
+    private View view;
+
+    private final Runnable longPress = () -> {
+        if (moved || fingers != 1) return;
+        dragging = true;
+        send(DOWN, 0, cx, cy);
+    };
+
+    private final Runnable fling = new Runnable() {
+        @Override
+        public void run() {
+            vx *= 0.93f;
+            vy *= 0.93f;
+            if (Math.abs(vx) < 1 && Math.abs(vy) < 1) {
+                scroll(0, 0);
+                return;
+            }
+            scroll(vx, vy);
+            h.postDelayed(this, 16);
+        }
+    };
+
+    private float bx(float x) {
+        return bufW > 0 && view.getWidth() > 0 ? x * bufW / view.getWidth() : x;
+    }
+
+    private float by(float y) {
+        return bufH > 0 && view.getHeight() > 0 ? y * bufH / view.getHeight() : y;
+    }
+
+    private void send(int action, int id, float x, float y) {
+        Presenter.touch(action, id, Math.max(0, (int) x), Math.max(0, (int) y));
+    }
+
+    /** delta do dedo em pixels do buffer; 0,0 encerra o scroll */
+    private void scroll(float dx, float dy) {
+        int ix = Math.round(-dx), iy = Math.round(-dy);
+        Presenter.raw(M_SCROLL, (ix & 0xffff) | ((iy & 0xffff) << 16), 0);
+    }
+
+    private void click(int button) {
+        Presenter.raw(M_KEY, 0x80000000 | 0x10000 | button, 0);
+        Presenter.raw(M_KEY, 0x80000000 | button, 0);
+    }
+
+    /** move sem botao: forca damage no compositor (P1) */
+    void nudge() {
+        if (cx < 0) {
+            cx = bufW / 2f;
+            cy = bufH / 2f;
+        }
+        send(MOVE, 0, cx, cy);
+    }
+
+    void handle(View v, MotionEvent e) {
+        view = v;
+        bridge(e);
+        if (debug) Log.i("txwl", "touch " + MotionEvent.actionToString(e.getAction()) + " n=" + e.getPointerCount() + " modo=" + mode);
+        if ("direct".equals(mode) && shim && directOk) direct(e);
+        else pointer(e);
+    }
+
+    private void direct(MotionEvent e) {
+        int a = e.getActionMasked();
+        if (a == MotionEvent.ACTION_DOWN) h.removeCallbacks(fling);
+        boolean one = a == MotionEvent.ACTION_DOWN || a == MotionEvent.ACTION_UP
+                || a == MotionEvent.ACTION_POINTER_DOWN || a == MotionEvent.ACTION_POINTER_UP;
+        int code = a == MotionEvent.ACTION_DOWN || a == MotionEvent.ACTION_POINTER_DOWN ? DOWN
+                : a == MotionEvent.ACTION_MOVE ? MOVE : UP;
+        if (!one && a != MotionEvent.ACTION_MOVE && a != MotionEvent.ACTION_CANCEL) return;
+        for (int i = 0; i < e.getPointerCount(); i++) {
+            if (one && i != e.getActionIndex()) continue;
+            send(code, (e.getPointerId(i) & 0xff) | NATIVE, bx(e.getX(i)), by(e.getY(i)));
+        }
+    }
+
+    private void pointer(MotionEvent e) {
+        boolean pad = "trackpad".equals(mode);
+        /* direct que falhou no compositor vira arrastar=rolar, para o Firefox continuar usavel */
+        boolean scrollDrag = !pad && (dragScroll || "direct".equals(mode)) && shim;
+        float x = 0, y = 0;
+        int n = e.getPointerCount();
+        for (int i = 0; i < n; i++) {
+            x += bx(e.getX(i)) / n;
+            y += by(e.getY(i)) / n;
+        }
+        float slop = ViewConfiguration.get(view.getContext()).getScaledTouchSlop();
+        switch (e.getActionMasked()) {
+            case MotionEvent.ACTION_DOWN:
+                h.removeCallbacks(fling);
+                sx0 = lx = x;
+                sy0 = ly = y;
+                vx = vy = 0;
+                t0 = lt = e.getEventTime();
+                fingers = 1;
+                moved = dragging = false;
+                if (!pad) {
+                    cx = x;
+                    cy = y;
+                    if (scrollDrag) send(MOVE, 0, cx, cy);
+                    else {
+                        send(DOWN, 0, cx, cy);
+                        dragging = true;
+                        return;
+                    }
+                } else if (cx < 0) {
+                    cx = bufW / 2f;
+                    cy = bufH / 2f;
+                }
+                h.postDelayed(longPress, ViewConfiguration.getLongPressTimeout());
+                break;
+            case MotionEvent.ACTION_POINTER_DOWN:
+                h.removeCallbacks(longPress);
+                if (dragging) {
+                    send(UP, 0, cx, cy);
+                    dragging = false;
+                }
+                fingers = Math.max(fingers, n);
+                sx0 = lx = x;
+                sy0 = ly = y;
+                break;
+            case MotionEvent.ACTION_POINTER_UP: {
+                float rx = 0, ry = 0;
+                for (int i = 0; i < n; i++) {
+                    if (i == e.getActionIndex()) continue;
+                    rx += bx(e.getX(i)) / (n - 1);
+                    ry += by(e.getY(i)) / (n - 1);
+                }
+                lx = rx;
+                ly = ry;
+                break;
+            }
+            case MotionEvent.ACTION_MOVE: {
+                if (!moved && Math.hypot(x - sx0, y - sy0) < slop) return;
+                moved = true;
+                h.removeCallbacks(longPress);
+                float dx = x - lx, dy = y - ly;
+                lx = x;
+                ly = y;
+                if (shim && (fingers == 2 || (scrollDrag && !dragging && fingers == 1))) {
+                    float dt = Math.max(1, e.getEventTime() - lt);
+                    vx = dx * 16 / dt;
+                    vy = dy * 16 / dt;
+                    scroll(dx, dy);
+                } else if (pad) {
+                    cx = Math.max(0, Math.min(bufW - 1, cx + dx * 1.5f));
+                    cy = Math.max(0, Math.min(bufH - 1, cy + dy * 1.5f));
+                    send(MOVE, 0, cx, cy);
+                } else if (fingers == 1) {
+                    cx = x;
+                    cy = y;
+                    send(MOVE, 0, cx, cy);
+                }
+                lt = e.getEventTime();
+                break;
+            }
+            case MotionEvent.ACTION_UP:
+            case MotionEvent.ACTION_CANCEL: {
+                h.removeCallbacks(longPress);
+                boolean tap = !moved && e.getActionMasked() == MotionEvent.ACTION_UP
+                        && e.getEventTime() - t0 < ViewConfiguration.getLongPressTimeout();
+                if (dragging) send(UP, 0, cx, cy);
+                else if (tap && fingers == 1) {
+                    send(DOWN, 0, cx, cy);
+                    send(UP, 0, cx, cy);
+                } else if (tap && fingers == 2 && shim) click(0x111);
+                else if (moved && shim && (fingers == 2 || scrollDrag)) {
+                    if (e.getEventTime() - lt < 80) h.post(fling);
+                    else scroll(0, 0);
+                }
+                dragging = false;
+                break;
+            }
+        }
+    }
+
+    /** P8: uma linha por dedo e "frame" no fim do pacote. */
+    private void bridge(MotionEvent e) {
+        if (fifo == null) return;
+        int a = e.getActionMasked();
+        String type = a == MotionEvent.ACTION_DOWN || a == MotionEvent.ACTION_POINTER_DOWN ? "down"
+                : a == MotionEvent.ACTION_UP || a == MotionEvent.ACTION_POINTER_UP ? "up"
+                : a == MotionEvent.ACTION_MOVE ? "move"
+                : a == MotionEvent.ACTION_CANCEL ? "cancel" : null;
+        if (type == null) return;
+        boolean all = a == MotionEvent.ACTION_MOVE || a == MotionEvent.ACTION_CANCEL;
+        StringBuilder b = new StringBuilder();
+        for (int i = 0; i < e.getPointerCount(); i++) {
+            if (!all && i != e.getActionIndex()) continue;
+            b.append(e.getEventTime()).append(' ').append(type).append(' ').append(e.getPointerId(i)).append(' ')
+                    .append((int) bx(e.getX(i))).append(' ').append((int) by(e.getY(i))).append(' ')
+                    .append(e.getPressure(i)).append('\n');
+        }
+        Presenter.bridge(fifo, b.append("frame\n").toString());
+    }
+}

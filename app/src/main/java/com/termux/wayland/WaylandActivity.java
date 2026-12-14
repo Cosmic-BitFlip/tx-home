@@ -4,12 +4,28 @@ import android.app.Activity;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.ActivityInfo;
 import android.preference.PreferenceManager;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.system.Os;
+import android.system.OsConstants;
+import android.text.InputType;
+import android.util.Log;
+import android.view.KeyCharacterMap;
+import android.view.KeyEvent;
+import android.view.inputmethod.BaseInputConnection;
+import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputConnection;
+import android.view.inputmethod.InputMethodManager;
+import android.widget.Toast;
 import android.view.MotionEvent;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
@@ -26,6 +42,18 @@ import com.termux.shared.termux.TermuxConstants;
 import com.termux.x11.LorieApp;
 import com.termux.x11.LoriePreferences;
 
+import java.io.BufferedReader;
+import java.io.File;
+import java.io.FileDescriptor;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
+import java.util.Map;
+import java.util.TreeMap;
+
 /**
  * Tela do modo Wayland: uma SurfaceView em tela cheia onde o Presenter (nativo) mostra os
  * quadros do compositor. Escolhida pela HomeActivity quando ~/.tx-home/session contem "wayland".
@@ -37,6 +65,17 @@ public class WaylandActivity extends Activity implements SurfaceHolder.Callback 
 
     private static final String CHANNEL = "txwl";
 
+    private static final String HOME = TermuxConstants.TERMUX_HOME_DIR_PATH;
+    private static final String PREFIX = TermuxConstants.TERMUX_PREFIX_DIR_PATH;
+    private static final String RUN = PREFIX + "/var/run/tx-home";
+
+    private static WaylandActivity current;
+    private static Thread control;
+
+    private final TouchRouter touch = new TouchRouter();
+    private final Handler ui = new Handler(Looper.getMainLooper());
+    private final ClipboardManager.OnPrimaryClipChangedListener clipListener = this::pushClipboard;
+    private String lastClip;
     private SurfaceView view;
     private int bufW, bufH;
 
@@ -44,14 +83,33 @@ public class WaylandActivity extends Activity implements SurfaceHolder.Callback 
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-        view = new SurfaceView(this);
+        timing("app-onCreate");
+        getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING);
+        startControl();
+        view = new SurfaceView(this) {
+            @Override
+            public boolean onCheckIsTextEditor() {
+                return true;
+            }
+
+            @Override
+            public InputConnection onCreateInputConnection(EditorInfo out) {
+                out.inputType = InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS;
+                out.imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI | EditorInfo.IME_FLAG_NO_FULLSCREEN;
+                return new Keyboard(this);
+            }
+        };
+        view.setFocusable(true);
+        view.setFocusableInTouchMode(true);
         view.getHolder().addCallback(this);
         view.setOnTouchListener((v, e) -> {
-            sendTouch(e);
+            if (e.getActionMasked() == MotionEvent.ACTION_DOWN) loadShim();
+            touch.handle(v, e);
             return true;
         });
         view.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> v.post(this::applyResolution));
         setContentView(view);
+        view.requestFocus();
     }
 
     /** As preferencias sao as mesmas da tela de configuracoes do X11 (LoriePreferences). */
@@ -62,13 +120,19 @@ public class WaylandActivity extends Activity implements SurfaceHolder.Callback 
     @Override
     protected void onResume() {
         super.onResume();
+        current = this;
+        timing("app-onResume");
+        loadPrefs();
         applyWindowSettings();
         view.post(this::applyResolution);
         showNotification();
+        getSystemService(ClipboardManager.class).addPrimaryClipChangedListener(clipListener);
+        redraw();
     }
 
     @Override
     protected void onPause() {
+        getSystemService(ClipboardManager.class).removePrimaryClipChangedListener(clipListener);
         getSystemService(NotificationManager.class).cancel(LorieApp.NOTIFICATION_ID);
         super.onPause();
     }
@@ -157,35 +221,12 @@ public class WaylandActivity extends Activity implements SurfaceHolder.Callback 
     }
 
     @Override
-    public boolean dispatchKeyEvent(android.view.KeyEvent e) {
-        int c = e.getKeyCode();
-        if (c == android.view.KeyEvent.KEYCODE_BACK || c == android.view.KeyEvent.KEYCODE_VOLUME_UP
-                || c == android.view.KeyEvent.KEYCODE_VOLUME_DOWN || c == android.view.KeyEvent.KEYCODE_POWER)
-            return super.dispatchKeyEvent(e);
-        if (e.getAction() == android.view.KeyEvent.ACTION_MULTIPLE) return true;
-        Presenter.key(e.getAction() == android.view.KeyEvent.ACTION_DOWN ? 1 : 0, c, e.getMetaState());
-        return true;
-    }
-
-    private void sendTouch(MotionEvent e) {
-        int action = e.getActionMasked();
-        boolean down = action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN;
-        boolean up = action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_POINTER_UP;
-        boolean all = action == MotionEvent.ACTION_MOVE || action == MotionEvent.ACTION_CANCEL;
-        if (!down && !up && !all) return;
-        int code = down ? 0 : action == MotionEvent.ACTION_MOVE ? 2 : 1;
-        for (int i = 0; i < e.getPointerCount(); i++) {
-            if (!all && i != e.getActionIndex()) continue;
-            /* da tela para o buffer (diferem quando a resolucao nao e nativa) */
-            float sx = bufW > 0 ? (float) bufW / view.getWidth() : 1, sy = bufH > 0 ? (float) bufH / view.getHeight() : 1;
-            Presenter.touch(code, e.getPointerId(i), Math.max(0, (int) (e.getX(i) * sx)), Math.max(0, (int) (e.getY(i) * sy)));
-        }
-    }
-
-    @Override
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
-        if (hasFocus && prefs().getBoolean("fullscreen", false)) hideBars();
+        if (!hasFocus) return;
+        if (prefs().getBoolean("fullscreen", false)) hideBars();
+        pushClipboard(); /* o Android so deixa ler a area de transferencia com foco */
+        redraw();
     }
 
     private void hideBars() {
@@ -219,12 +260,283 @@ public class WaylandActivity extends Activity implements SurfaceHolder.Callback 
     public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {
         bufW = width;
         bufH = height;
+        touch.bufW = width;
+        touch.bufH = height;
+        timing("surfaceChanged");
         Presenter.start(holder.getSurface(), TermuxConstants.TERMUX_TMP_PREFIX_DIR_PATH + "/" + SOCKET_NAME,
                 width, height);
+        redraw();
+        waitFirstFrame(Presenter.frames(), 0);
     }
 
     @Override
     public void surfaceDestroyed(SurfaceHolder holder) {
         Presenter.stop();
+    }
+
+    /* ---- P1/P2 ---- */
+
+    private final Runnable nudge = () -> {
+        loadShim();
+        touch.nudge();
+    };
+
+    private void redraw() {
+        ui.removeCallbacks(nudge);
+        for (int ms : new int[]{0, 120, 500, 1500}) ui.postDelayed(nudge, ms);
+        view.invalidate();
+    }
+
+    private void waitFirstFrame(int before, int tries) {
+        if (Presenter.frames() != before) timing("primeiro-quadro");
+        else if (tries < 200) ui.postDelayed(() -> waitFirstFrame(before, tries + 1), 100);
+    }
+
+    private static void timing(String what) {
+        File f = new File(HOME, ".cache/tx-start-timing.log");
+        try (FileOutputStream o = new FileOutputStream(f, true)) {
+            long t = System.currentTimeMillis();
+            o.write(String.format(java.util.Locale.ROOT, "%s %d.%03d\n", what, t / 1000, t % 1000).getBytes());
+        } catch (IOException ignored) {
+        }
+    }
+
+    /* ---- P7: tx-pref escreve "set chave valor" no FIFO ---- */
+
+    private void startControl() {
+        new File(RUN).mkdirs();
+        Presenter.mkfifo(RUN + "/control.fifo");
+        Presenter.mkfifo(RUN + "/touchbridge.fifo");
+        touch.fifo = RUN + "/touchbridge.fifo";
+        if (control != null) return;
+        control = new Thread(() -> {
+            try {
+                FileDescriptor fd = Os.open(RUN + "/control.fifo", OsConstants.O_RDWR, 0);
+                BufferedReader r = new BufferedReader(new InputStreamReader(new FileInputStream(fd), StandardCharsets.UTF_8));
+                String line;
+                while ((line = r.readLine()) != null) {
+                    String[] p = line.split(" ", 3);
+                    if (p.length == 3 && "set".equals(p[0]))
+                        new Handler(Looper.getMainLooper()).post(() -> {
+                            if (current != null) current.setPref(p[1], p[2]);
+                        });
+                }
+            } catch (Exception e) {
+                Log.e("txwl", "control.fifo", e);
+            }
+        }, "tx-control");
+        control.setDaemon(true);
+        control.start();
+    }
+
+    private void setPref(String key, String value) {
+        SharedPreferences p = prefs();
+        if ("touchMode".equals(key)) {
+            if ("next".equals(value))
+                value = "direct".equals(touch.mode) ? "trackpad" : "trackpad".equals(touch.mode) ? "simulated" : "direct";
+            key = "txTouchMode"; /* a chave touchMode do X11 usa outros valores */
+        }
+        Object old = p.getAll().get(key);
+        SharedPreferences.Editor e = p.edit();
+        try {
+            if (old instanceof Boolean || (old == null && (value.equals("true") || value.equals("false"))))
+                e.putBoolean(key, Boolean.parseBoolean(value));
+            else if (old instanceof Integer) e.putInt(key, Integer.parseInt(value));
+            else e.putString(key, value);
+        } catch (NumberFormatException x) {
+            return;
+        }
+        e.apply();
+        if ("txTouchMode".equals(key)) {
+            loadShim();
+            String note = "direct".equals(value) && !touch.shim ? " (sem libtxshim: agindo como simulated)" : "";
+            Toast.makeText(this, "Toque: " + value + note, Toast.LENGTH_SHORT).show();
+        }
+        loadPrefs();
+        applyWindowSettings();
+        view.post(this::applyResolution);
+    }
+
+    private void loadShim() {
+        touch.shim = new File(RUN, "shim.ok").exists();
+        touch.directOk = !new File(RUN, "direct.fail").exists();
+    }
+
+    private void loadPrefs() {
+        SharedPreferences p = prefs();
+        touch.mode = p.getString("txTouchMode", "direct");
+        touch.dragScroll = p.getBoolean("dragScroll", false);
+        touch.debug = p.getBoolean("debug", false);
+        loadShim();
+        Map<String, Object> all = new TreeMap<>(p.getAll());
+        all.remove("txTouchMode");
+        all.put("touchMode", touch.mode);
+        all.put("dragScroll", touch.dragScroll);
+        all.put("debug", touch.debug);
+        all.put("volumeKeys", p.getString("volumeKeys", "compositor"));
+        all.put("backKey", p.getString("backKey", "keyboard"));
+        all.put("clipboardSync", p.getBoolean("clipboardSync", true));
+        StringBuilder b = new StringBuilder();
+        for (Map.Entry<String, Object> x : all.entrySet())
+            b.append(x.getKey()).append('=').append(x.getValue()).append('\n');
+        try (FileOutputStream o = new FileOutputStream(RUN + "/prefs")) {
+            o.write(b.toString().getBytes(StandardCharsets.UTF_8));
+        } catch (IOException e) {
+            Log.e("txwl", "prefs", e);
+        }
+    }
+
+    /* ---- P5: teclas e teclado do Android ---- */
+
+    @Override
+    public boolean dispatchKeyEvent(KeyEvent e) {
+        int c = e.getKeyCode();
+        if (touch.debug) Log.i("txwl", "key " + e);
+        if (c == KeyEvent.KEYCODE_POWER) return super.dispatchKeyEvent(e);
+        if (c == KeyEvent.KEYCODE_VOLUME_UP || c == KeyEvent.KEYCODE_VOLUME_DOWN) {
+            loadShim();
+            if (!touch.shim || !"compositor".equals(prefs().getString("volumeKeys", "compositor")))
+                return super.dispatchKeyEvent(e);
+            if (e.getRepeatCount() == 0 || e.getAction() == KeyEvent.ACTION_UP) {
+                int evdev = c == KeyEvent.KEYCODE_VOLUME_UP ? 115 : 114;
+                int down = e.getAction() == KeyEvent.ACTION_DOWN ? 0x10000 : 0;
+                Presenter.raw(4, 0x80000000 | down | evdev, 0);
+            }
+            return true;
+        }
+        if (c == KeyEvent.KEYCODE_BACK) {
+            String back = prefs().getString("backKey", "keyboard");
+            if ("android".equals(back)) return super.dispatchKeyEvent(e);
+            if ("keyboard".equals(back)) {
+                if (e.getAction() == KeyEvent.ACTION_UP) toggleKeyboard();
+                return true;
+            }
+        }
+        if (e.getAction() == KeyEvent.ACTION_MULTIPLE) {
+            if (e.getCharacters() != null) type(e.getCharacters());
+            return true;
+        }
+        Presenter.key(e.getAction() == KeyEvent.ACTION_DOWN ? 1 : 0, c, e.getMetaState());
+        return true;
+    }
+
+    private void toggleKeyboard() {
+        InputMethodManager im = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
+        view.requestFocus();
+        boolean open = false;
+        if (Build.VERSION.SDK_INT >= 30) {
+            WindowInsets in = view.getRootWindowInsets();
+            open = in != null && in.isVisible(WindowInsets.Type.ime());
+        }
+        if (open) im.hideSoftInputFromWindow(view.getWindowToken(), 0);
+        else if (Build.VERSION.SDK_INT >= 30) im.showSoftInput(view, 0);
+        else im.toggleSoftInput(0, 0);
+    }
+
+    private void tap(int code) {
+        Presenter.key(1, code, 0);
+        Presenter.key(0, code, 0);
+    }
+
+    /** Texto do teclado do Android: teclas quando ha mapa; senao (acentos) wtype. */
+    private void type(String text) {
+        KeyEvent[] ev = KeyCharacterMap.load(KeyCharacterMap.VIRTUAL_KEYBOARD).getEvents(text.toCharArray());
+        if (ev == null) {
+            run(null, PREFIX + "/bin/wtype", "--", text);
+            return;
+        }
+        for (KeyEvent k : ev)
+            Presenter.key(k.getAction() == KeyEvent.ACTION_DOWN ? 1 : 0, k.getKeyCode(), k.getMetaState());
+    }
+
+    private final class Keyboard extends BaseInputConnection {
+        private String composing = "";
+
+        Keyboard(View v) {
+            super(v, false);
+        }
+
+        /* troca o texto em composicao apagando so a parte que mudou */
+        private void replace(String s) {
+            int i = 0;
+            while (i < s.length() && i < composing.length() && s.charAt(i) == composing.charAt(i)) i++;
+            for (int k = composing.length(); k > i; k--) tap(KeyEvent.KEYCODE_DEL);
+            if (i < s.length()) type(s.substring(i));
+        }
+
+        @Override
+        public boolean setComposingText(CharSequence t, int pos) {
+            replace(t.toString());
+            composing = t.toString();
+            return true;
+        }
+
+        @Override
+        public boolean commitText(CharSequence t, int pos) {
+            replace(t.toString());
+            composing = "";
+            return true;
+        }
+
+        @Override
+        public boolean finishComposingText() {
+            composing = "";
+            return true;
+        }
+
+        @Override
+        public boolean deleteSurroundingText(int before, int after) {
+            for (int i = 0; i < before; i++) tap(KeyEvent.KEYCODE_DEL);
+            return true;
+        }
+
+        @Override
+        public boolean performEditorAction(int action) {
+            tap(KeyEvent.KEYCODE_ENTER);
+            return true;
+        }
+
+        @Override
+        public boolean sendKeyEvent(KeyEvent e) {
+            return dispatchKeyEvent(e);
+        }
+    }
+
+    /* ---- P6: Android -> Wayland (o outro sentido e o tx-clip watch) ---- */
+
+    private void pushClipboard() {
+        if (!prefs().getBoolean("clipboardSync", true)) return;
+        ClipData c = getSystemService(ClipboardManager.class).getPrimaryClip();
+        if (c == null || c.getItemCount() == 0) return;
+        CharSequence t = c.getItemAt(0).coerceToText(this);
+        if (t == null || t.length() == 0 || t.toString().equals(lastClip)) return;
+        lastClip = t.toString();
+        run(lastClip, PREFIX + "/bin/bash", HOME + "/.local/bin/tx-clip", "in");
+    }
+
+    private static void run(String stdin, String... cmd) {
+        new Thread(() -> {
+            try {
+                ProcessBuilder b = new ProcessBuilder(cmd);
+                Map<String, String> env = b.environment();
+                env.put("HOME", HOME);
+                env.put("PREFIX", PREFIX);
+                env.put("TMPDIR", PREFIX + "/tmp");
+                env.put("XDG_RUNTIME_DIR", PREFIX + "/tmp");
+                env.put("WAYLAND_DISPLAY", "wayland-0");
+                env.put("PATH", PREFIX + "/bin");
+                String[] socks = new File(PREFIX + "/tmp").list((d, n) -> n.matches("wayland-\\d+"));
+                if (socks != null && socks.length > 0) env.put("WAYLAND_DISPLAY", socks[0]);
+                b.redirectErrorStream(true);
+                b.redirectOutput(new File("/dev/null"));
+                Process p = b.start();
+                try (OutputStream o = p.getOutputStream()) {
+                    if (stdin != null) o.write(stdin.getBytes(StandardCharsets.UTF_8));
+                }
+                p.waitFor();
+            } catch (Exception e) {
+                Log.e("txwl", "run " + cmd[0], e);
+            }
+        }).start();
     }
 }

@@ -16,6 +16,8 @@
 #include <android/native_window_jni.h>
 #include <dlfcn.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <jni.h>
 #include <poll.h>
 #include <pthread.h>
@@ -54,9 +56,10 @@ static struct {
     ANativeWindow *win;
     void *sc;
     void *bufs[MAXBUF];
-    int w, h, shown, running, cli;
+    int w, h, shown, running, cli, last;
+    unsigned frames;
     char path[108];
-} S = {.cli = -1};
+} S = {.cli = -1, .last = -1};
 
 /* protege sc, win, w, h e cli (thread da UI x thread do socket) */
 static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
@@ -157,13 +160,18 @@ static void session(int c) {
                 LOGE("falha ao receber o AHardwareBuffer");
                 break;
             }
+            pthread_mutex_lock(&mu);
             if (S.bufs[m.a]) A.ab_release(S.bufs[m.a]);
             S.bufs[m.a] = ab;
+            if (S.last == (int)m.a) S.last = -1;
+            pthread_mutex_unlock(&mu);
         } else if (m.type == M_FRAME && m.a < MAXBUF && S.bufs[m.a]) {
             int f = m.b ? fence : -1;
             if (!m.b && fence >= 0) close(fence);
             pthread_mutex_lock(&mu);
             present((int)m.a, f);
+            S.last = (int)m.a;
+            S.frames++;
             pthread_mutex_unlock(&mu);
         } else if (fence >= 0) {
             close(fence);
@@ -198,9 +206,10 @@ static void *run(void *arg) {
         session(c);
         pthread_mutex_lock(&mu);
         S.cli = -1;
+        S.last = -1; /* buffers mudam sob o mesmo lock que o re-present usa */
+        release_bufs();
         pthread_mutex_unlock(&mu);
         close(c);
-        release_bufs();
     }
 }
 
@@ -234,6 +243,8 @@ JNIEXPORT jboolean JNICALL Java_com_termux_wayland_Presenter_start(JNIEnv *env, 
         S.h = h;
         S.shown = 0;
         ok = 1;
+        /* P1: surface nova mostra ja o ultimo quadro, sem esperar o compositor ter damage */
+        if (S.last >= 0 && S.bufs[S.last] && S.w == w && S.h == h) present(S.last, -1);
         if (!S.running) {
             pthread_t th;
             strncpy(S.path, p, sizeof S.path - 1);
@@ -274,4 +285,45 @@ JNIEXPORT void JNICALL Java_com_termux_wayland_Presenter_key(JNIEnv *env, jclass
     pthread_mutex_lock(&mu);
     if (S.cli >= 0) send(S.cli, &m, sizeof m, MSG_NOSIGNAL | MSG_DONTWAIT);
     pthread_mutex_unlock(&mu);
+}
+
+/* mensagem crua ao compositor (teclas evdev e scroll, tratadas pelo libtxshim) */
+JNIEXPORT void JNICALL Java_com_termux_wayland_Presenter_raw(JNIEnv *env, jclass cls, jint type, jint a, jint b) {
+    (void)env;
+    (void)cls;
+    Msg m = {MAGIC, (uint32_t)type, (uint32_t)a, (uint32_t)b};
+    pthread_mutex_lock(&mu);
+    if (S.cli >= 0) send(S.cli, &m, sizeof m, MSG_NOSIGNAL | MSG_DONTWAIT);
+    pthread_mutex_unlock(&mu);
+}
+
+JNIEXPORT jint JNICALL Java_com_termux_wayland_Presenter_frames(JNIEnv *env, jclass cls) {
+    (void)env;
+    (void)cls;
+    return (jint)S.frames;
+}
+
+JNIEXPORT void JNICALL Java_com_termux_wayland_Presenter_mkfifo(JNIEnv *env, jclass cls, jstring path) {
+    (void)cls;
+    const char *p = (*env)->GetStringUTFChars(env, path, NULL);
+    if (!p) return;
+    mkfifo(p, 0600);
+    (*env)->ReleaseStringUTFChars(env, path, p);
+}
+
+/* P8: nunca bloqueia; sem leitor (ENXIO) ou fila cheia, descarta */
+JNIEXPORT void JNICALL Java_com_termux_wayland_Presenter_bridge(JNIEnv *env, jclass cls, jstring path, jstring text) {
+    (void)cls;
+    const char *p = (*env)->GetStringUTFChars(env, path, NULL);
+    const char *t = (*env)->GetStringUTFChars(env, text, NULL);
+    if (p && t) {
+        int fd = open(p, O_WRONLY | O_NONBLOCK | O_CLOEXEC);
+        if (fd >= 0) {
+            ssize_t n = write(fd, t, strlen(t));
+            (void)n;
+            close(fd);
+        }
+    }
+    if (t) (*env)->ReleaseStringUTFChars(env, text, t);
+    if (p) (*env)->ReleaseStringUTFChars(env, path, p);
 }

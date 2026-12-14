@@ -21,4 +21,12 @@ final class Presenter {
 
     /** tecla: down 1/0, keyCode do Android, metaState. */
     static native void key(int down, int code, int meta);
+
+    static native void raw(int type, int a, int b);
+
+    static native int frames();
+
+    static native void mkfifo(String path);
+
+    static native void bridge(String fifo, String lines);
 }
