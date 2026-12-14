@@ -28,7 +28,8 @@ final class TouchRouter {
     private float sx0, sy0, lx, ly, vx, vy;
     private long t0, lt;
     private int fingers;
-    private boolean moved, dragging;
+    private boolean moved, dragging, pinch;
+    private float span0, spanLast;
     private View view;
 
     private final Runnable longPress = () -> {
@@ -83,6 +84,36 @@ final class TouchRouter {
         send(MOVE, 0, cx, cy);
     }
 
+    private float span(MotionEvent e) {
+        return (float) Math.hypot(bx(e.getX(1)) - bx(e.getX(0)), by(e.getY(1)) - by(e.getY(0)));
+    }
+
+    /** dois dedos abrindo/fechando viram Ctrl+roda (libtxshim); true = gesto consumido */
+    private boolean pinch(MotionEvent e, float x, float y, float slop) {
+        if (!shim || fingers != 2) return false;
+        if (e.getPointerCount() < 2) return pinch;
+        float s = span(e);
+        if (!pinch) {
+            float d = Math.abs(s - span0);
+            if (d < 2 * slop || d < Math.hypot(x - sx0, y - sy0)) return false;
+            pinch = moved = true;
+            h.removeCallbacks(longPress);
+            spanLast = span0;
+            if (!"trackpad".equals(mode)) {
+                cx = x;
+                cy = y;
+                send(MOVE, 0, cx, cy);
+            }
+        }
+        float step = Math.max(24, bufW / 14f);
+        while (Math.abs(s - spanLast) >= step) {
+            int dir = s > spanLast ? -1 : 1;
+            Presenter.raw(M_SCROLL, (dir & 0xffff) << 16, 1);
+            spanLast += s > spanLast ? step : -step;
+        }
+        return true;
+    }
+
     void handle(View v, MotionEvent e) {
         view = v;
         bridge(e);
@@ -124,7 +155,7 @@ final class TouchRouter {
                 vx = vy = 0;
                 t0 = lt = e.getEventTime();
                 fingers = 1;
-                moved = dragging = false;
+                moved = dragging = pinch = false;
                 if (!pad) {
                     cx = x;
                     cy = y;
@@ -147,6 +178,7 @@ final class TouchRouter {
                     dragging = false;
                 }
                 fingers = Math.max(fingers, n);
+                if (n == 2) span0 = span(e);
                 sx0 = lx = x;
                 sy0 = ly = y;
                 break;
@@ -162,6 +194,7 @@ final class TouchRouter {
                 break;
             }
             case MotionEvent.ACTION_MOVE: {
+                if (pinch(e, x, y, slop)) return;
                 if (!moved && Math.hypot(x - sx0, y - sy0) < slop) return;
                 moved = true;
                 h.removeCallbacks(longPress);
@@ -190,7 +223,8 @@ final class TouchRouter {
                 h.removeCallbacks(longPress);
                 boolean tap = !moved && e.getActionMasked() == MotionEvent.ACTION_UP
                         && e.getEventTime() - t0 < ViewConfiguration.getLongPressTimeout();
-                if (dragging) send(UP, 0, cx, cy);
+                if (pinch) pinch = false;
+                else if (dragging) send(UP, 0, cx, cy);
                 else if (tap && fingers == 1) {
                     send(DOWN, 0, cx, cy);
                     send(UP, 0, cx, cy);
