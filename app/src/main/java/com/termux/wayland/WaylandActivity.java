@@ -73,6 +73,23 @@ public class WaylandActivity extends Activity implements SurfaceHolder.Callback 
     private static final String PREFIX = TermuxConstants.TERMUX_PREFIX_DIR_PATH;
     private static final String RUN = PREFIX + "/var/run/tx-home";
 
+    /** Grava "L A" em RUN/surface: o tx-ctl orient iguala o output do mango a isto e troca o wallpaper. */
+    private void publishSurface(int w, int h) {
+        try {
+            java.io.File d = new java.io.File(TermuxConstants.TERMUX_PREFIX_DIR_PATH + "/var/run/tx-home");
+            d.mkdirs();
+            java.io.File t = new java.io.File(d, "surface.tmp");
+            try (java.io.FileOutputStream o = new java.io.FileOutputStream(t)) {
+                o.write((w + " " + h + "\n").getBytes());
+            }
+            if (!t.renameTo(new java.io.File(d, "surface"))) android.util.Log.w("txwl", "surface: rename falhou");
+            android.util.Log.i("txwl", "surface " + w + "x" + h + (w > h ? " paisagem" : " retrato"));
+        } catch (Exception e) {
+            android.util.Log.e("txwl", "surface", e);
+        }
+    }
+
+
     private static WaylandActivity current;
     private static Thread control;
 
@@ -124,21 +141,6 @@ public class WaylandActivity extends Activity implements SurfaceHolder.Callback 
         arrow.getHolder().addCallback(new SurfaceHolder.Callback() {
             @Override public void surfaceCreated(SurfaceHolder h) { drawArrow(h, aw, ah); }
             @Override public void surfaceChanged(SurfaceHolder h, int f, int w, int hh) { drawArrow(h, aw, ah); }
-    /** Grava "L A" em RUN/surface: o tx-ctl orient iguala o output do mango a isto e troca o wallpaper. */
-    private void publishSurface(int w, int h) {
-        try {
-            java.io.File d = new java.io.File(TermuxConstants.TERMUX_PREFIX_DIR_PATH + "/var/run/tx-home");
-            d.mkdirs();
-            java.io.File t = new java.io.File(d, "surface.tmp");
-            try (java.io.FileOutputStream o = new java.io.FileOutputStream(t)) {
-                o.write((w + " " + h + "\n").getBytes());
-            }
-            if (!t.renameTo(new java.io.File(d, "surface"))) android.util.Log.w("txwl", "surface: rename falhou");
-            android.util.Log.i("txwl", "surface " + w + "x" + h + (w > h ? " paisagem" : " retrato"));
-        } catch (Exception e) {
-            android.util.Log.e("txwl", "surface", e);
-        }
-    }
 
             @Override public void surfaceDestroyed(SurfaceHolder h) { }
         });
