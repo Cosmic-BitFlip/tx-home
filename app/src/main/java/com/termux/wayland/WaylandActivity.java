@@ -115,33 +115,49 @@ public class WaylandActivity extends Activity implements SurfaceHolder.Callback 
         FrameLayout root = new FrameLayout(this);
         root.addView(view, new FrameLayout.LayoutParams(-1, -1));
         float dp = getResources().getDisplayMetrics().density;
-        View arrow = new View(this) {
-            private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
-            private final Path path = new Path();
-
-            @Override
-            protected void onDraw(Canvas c) {
-                float k = getHeight() / 22f;
-                float[] p = {1, 1, 1, 18, 5, 14, 8, 21, 11, 20, 8, 13, 13, 13};
-                path.reset();
-                path.moveTo(p[0] * k, p[1] * k);
-                for (int i = 2; i < p.length; i += 2) path.lineTo(p[i] * k, p[i + 1] * k);
-                path.close();
-                paint.setStyle(Paint.Style.FILL);
-                paint.setColor(0xffe0def4);
-                c.drawPath(path, paint);
-                paint.setStyle(Paint.Style.STROKE);
-                paint.setStrokeWidth(1.4f * k);
-                paint.setColor(0xff191724);
-                c.drawPath(path, paint);
-            }
-        };
+        /* Como o Termux:X11: o cursor e uma SurfaceView propria (media overlay), acima da
+         * imagem do compositor, desenhada uma vez; so a posicao muda. */
+        final int aw = (int) (18 * dp), ah = (int) (26 * dp);
+        SurfaceView arrow = new SurfaceView(this);
+        arrow.setZOrderMediaOverlay(true);
+        arrow.getHolder().setFormat(android.graphics.PixelFormat.TRANSLUCENT);
+        arrow.getHolder().addCallback(new SurfaceHolder.Callback() {
+            @Override public void surfaceCreated(SurfaceHolder h) { drawArrow(h, aw, ah); }
+            @Override public void surfaceChanged(SurfaceHolder h, int f, int w, int hh) { drawArrow(h, aw, ah); }
+            @Override public void surfaceDestroyed(SurfaceHolder h) { }
+        });
         arrow.setVisibility(View.GONE);
-        root.addView(arrow, new FrameLayout.LayoutParams((int) (18 * dp), (int) (26 * dp)));
+        root.addView(arrow, new FrameLayout.LayoutParams(aw, ah));
         touch.view = view;
         touch.cursor = arrow;
         setContentView(root);
         view.requestFocus();
+    }
+
+    private static void drawArrow(SurfaceHolder h, int w, int hgt) {
+        Canvas c = null;
+        try {
+            c = h.lockCanvas();
+            if (c == null) return;
+            c.drawColor(0, android.graphics.PorterDuff.Mode.CLEAR);
+            float k = hgt / 22f;
+            float[] p = {1, 1, 1, 18, 5, 14, 8, 21, 11, 20, 8, 13, 13, 13};
+            Path path = new Path();
+            path.moveTo(p[0] * k, p[1] * k);
+            for (int i = 2; i < p.length; i += 2) path.lineTo(p[i] * k, p[i + 1] * k);
+            path.close();
+            Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+            paint.setStyle(Paint.Style.FILL);
+            paint.setColor(0xffe0def4);
+            c.drawPath(path, paint);
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeWidth(1.4f * k);
+            paint.setColor(0xff191724);
+            c.drawPath(path, paint);
+        } catch (Exception ignored) {
+        } finally {
+            if (c != null) h.unlockCanvasAndPost(c);
+        }
     }
 
     /** As preferencias sao as mesmas da tela de configuracoes do X11 (LoriePreferences). */
