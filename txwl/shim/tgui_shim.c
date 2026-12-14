@@ -266,7 +266,12 @@ tgui_err tgui_hardware_buffer_create(tgui_connection c, tgui_hardware_buffer *b,
     if (slot < 0) return TGUI_ERR_NOMEM;
     static const uint32_t formats[] = {1, 2, 3, 4}; /* RGBA8888 RGBX8888 RGB888 RGB565 */
     static const uint64_t cpur[] = {0, 0x2, 0x3}, cpuw[] = {0, 0x20, 0x30};
-    Desc d = {w, h, 1, formats[fmt], 0x100ULL | 0x200ULL | 0x800ULL | cpur[rd] | cpuw[wr], 0, 0, 0};
+    /* TXWL_PAD=N: arredonda largura e altura do buffer p/ multiplo de N (alguns drivers Mali exigem fd maior) */
+    const char *pe = getenv("TXWL_PAD");
+    uint32_t pad = pe ? (uint32_t)atoi(pe) : 0;
+    if (pad > 1) { w = (w + pad - 1) / pad * pad; h = (h + pad - 1) / pad * pad; }
+    if (getenv("TXWL_DEBUG")) fprintf(stderr, "txwl: buffer %ux%u slot %d\n", w, h, slot);
+    Desc d = {w, h, 1, formats[fmt], (getenv("TXWL_USAGE") ? strtoull(getenv("TXWL_USAGE"), 0, 16) : 0x300ULL) | cpur[rd] | cpuw[wr], 0, 0, 0};
     void *ab = NULL;
     if (ah_alloc(&d, &ab) || !ab) goto fail;
     pthread_mutex_lock(&c->tx);
