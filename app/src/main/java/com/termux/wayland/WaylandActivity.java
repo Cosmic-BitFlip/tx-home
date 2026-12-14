@@ -124,6 +124,22 @@ public class WaylandActivity extends Activity implements SurfaceHolder.Callback 
         arrow.getHolder().addCallback(new SurfaceHolder.Callback() {
             @Override public void surfaceCreated(SurfaceHolder h) { drawArrow(h, aw, ah); }
             @Override public void surfaceChanged(SurfaceHolder h, int f, int w, int hh) { drawArrow(h, aw, ah); }
+    /** Grava "L A" em RUN/surface: o tx-ctl orient iguala o output do mango a isto e troca o wallpaper. */
+    private void publishSurface(int w, int h) {
+        try {
+            java.io.File d = new java.io.File(RUN);
+            d.mkdirs();
+            java.io.File t = new java.io.File(d, "surface.tmp");
+            try (java.io.FileOutputStream o = new java.io.FileOutputStream(t)) {
+                o.write((w + " " + h + "\n").getBytes());
+            }
+            if (!t.renameTo(new java.io.File(d, "surface"))) Log.w("txwl", "surface: rename falhou");
+            Log.i("txwl", "surface " + w + "x" + h + (w > h ? " paisagem" : " retrato"));
+        } catch (Exception e) {
+            Log.e("txwl", "surface", e);
+        }
+    }
+
             @Override public void surfaceDestroyed(SurfaceHolder h) { }
         });
         arrow.setVisibility(View.GONE);
@@ -312,6 +328,7 @@ public class WaylandActivity extends Activity implements SurfaceHolder.Callback 
         touch.bufW = width;
         touch.bufH = height;
         timing("surfaceChanged");
+        publishSurface(width, height);
         Presenter.start(holder.getSurface(), TermuxConstants.TERMUX_TMP_PREFIX_DIR_PATH + "/" + SOCKET_NAME,
                 width, height);
         redraw();
