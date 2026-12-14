@@ -1,9 +1,0 @@
-#!/data/data/com.termux/files/usr/bin/bash
-# mango com GPU (renderer AHardwareBuffer) desenhando direto no app tx-home (modo Wayland).
-# Requer a tela Wayland aberta (host em $TMPDIR/txwl.sock). Prefira "tx-wayland",
-# que espera o host antes de iniciar.
-export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-$TMPDIR}"
-export WLR_BACKENDS=txwl MANGO_TERMUX_RENDERER=ahb WLR_LIBINPUT_NO_DEVICES=1
-export XDG_SESSION_TYPE=wayland
-unset LD_LIBRARY_PATH LD_PRELOAD DISPLAY
-exec "$PREFIX/lib/mango-termux/mango" "$@"
