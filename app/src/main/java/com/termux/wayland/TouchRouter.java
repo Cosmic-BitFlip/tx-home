@@ -30,7 +30,18 @@ final class TouchRouter {
     private int fingers;
     private boolean moved, dragging, pinch;
     private float span0, spanLast;
-    private View view;
+    View view;
+    /* o compositor nao desenha o cursor nesta saida: o app desenha a seta por cima */
+    View cursor;
+
+    void showCursor() {
+        if (cursor == null || view == null) return;
+        boolean on = !("direct".equals(mode) && shim && directOk) && cx >= 0 && bufW > 0 && bufH > 0;
+        cursor.setVisibility(on ? View.VISIBLE : View.GONE);
+        if (!on) return;
+        cursor.setTranslationX(view.getLeft() + cx * view.getWidth() / bufW);
+        cursor.setTranslationY(view.getTop() + cy * view.getHeight() / bufH);
+    }
 
     private final Runnable longPress = () -> {
         if (moved || fingers != 1) return;
@@ -62,6 +73,7 @@ final class TouchRouter {
 
     private void send(int action, int id, float x, float y) {
         Presenter.touch(action, id, Math.max(0, (int) x), Math.max(0, (int) y));
+        showCursor();
     }
 
     /** delta do dedo em pixels do buffer; 0,0 encerra o scroll */

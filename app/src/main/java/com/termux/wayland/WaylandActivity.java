@@ -10,6 +10,9 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.ActivityInfo;
+import android.graphics.Canvas;
+import android.graphics.Paint;
+import android.graphics.Path;
 import android.preference.PreferenceManager;
 import android.os.Build;
 import android.os.Bundle;
@@ -34,6 +37,7 @@ import android.view.Window;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.view.WindowManager;
+import android.widget.FrameLayout;
 
 import androidx.core.app.NotificationCompat;
 
@@ -108,7 +112,35 @@ public class WaylandActivity extends Activity implements SurfaceHolder.Callback 
             return true;
         });
         view.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> v.post(this::applyResolution));
-        setContentView(view);
+        FrameLayout root = new FrameLayout(this);
+        root.addView(view, new FrameLayout.LayoutParams(-1, -1));
+        float dp = getResources().getDisplayMetrics().density;
+        View arrow = new View(this) {
+            private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+            private final Path path = new Path();
+
+            @Override
+            protected void onDraw(Canvas c) {
+                float k = getHeight() / 22f;
+                float[] p = {1, 1, 1, 18, 5, 14, 8, 21, 11, 20, 8, 13, 13, 13};
+                path.reset();
+                path.moveTo(p[0] * k, p[1] * k);
+                for (int i = 2; i < p.length; i += 2) path.lineTo(p[i] * k, p[i + 1] * k);
+                path.close();
+                paint.setStyle(Paint.Style.FILL);
+                paint.setColor(0xffe0def4);
+                c.drawPath(path, paint);
+                paint.setStyle(Paint.Style.STROKE);
+                paint.setStrokeWidth(1.4f * k);
+                paint.setColor(0xff191724);
+                c.drawPath(path, paint);
+            }
+        };
+        arrow.setVisibility(View.GONE);
+        root.addView(arrow, new FrameLayout.LayoutParams((int) (18 * dp), (int) (26 * dp)));
+        touch.view = view;
+        touch.cursor = arrow;
+        setContentView(root);
         view.requestFocus();
     }
 
@@ -226,6 +258,7 @@ public class WaylandActivity extends Activity implements SurfaceHolder.Callback 
         if (!hasFocus) return;
         if (prefs().getBoolean("fullscreen", false)) hideBars();
         pushClipboard(); /* o Android so deixa ler a area de transferencia com foco */
+        ui.postDelayed(this::pushClipboard, 400); /* logo apos o foco a leitura pode vir vazia */
         redraw();
     }
 
@@ -279,6 +312,7 @@ public class WaylandActivity extends Activity implements SurfaceHolder.Callback 
     private final Runnable nudge = () -> {
         loadShim();
         touch.nudge();
+        touch.showCursor();
     };
 
     private void redraw() {
@@ -507,11 +541,22 @@ public class WaylandActivity extends Activity implements SurfaceHolder.Callback 
     private void pushClipboard() {
         if (!prefs().getBoolean("clipboardSync", true)) return;
         ClipData c = getSystemService(ClipboardManager.class).getPrimaryClip();
-        if (c == null || c.getItemCount() == 0) return;
-        CharSequence t = c.getItemAt(0).coerceToText(this);
-        if (t == null || t.length() == 0 || t.toString().equals(lastClip)) return;
+        CharSequence t = c == null || c.getItemCount() == 0 ? null : c.getItemAt(0).coerceToText(this);
+        if (t == null || t.length() == 0) {
+            clipLog("app: area de transferencia vazia ou sem acesso");
+            return;
+        }
+        if (t.toString().equals(lastClip)) return;
         lastClip = t.toString();
+        clipLog("app: enviando " + lastClip.length() + " caracteres");
         run(lastClip, PREFIX + "/bin/bash", HOME + "/.local/bin/tx-clip", "in");
+    }
+
+    private static void clipLog(String line) {
+        try (FileOutputStream o = new FileOutputStream(HOME + "/.cache/tx/clip.log", true)) {
+            o.write((line + "\n").getBytes(StandardCharsets.UTF_8));
+        } catch (IOException ignored) {
+        }
     }
 
     private static void run(String stdin, String... cmd) {
@@ -528,7 +573,7 @@ public class WaylandActivity extends Activity implements SurfaceHolder.Callback 
                 String[] socks = new File(PREFIX + "/tmp").list((d, n) -> n.matches("wayland-\\d+"));
                 if (socks != null && socks.length > 0) env.put("WAYLAND_DISPLAY", socks[0]);
                 b.redirectErrorStream(true);
-                b.redirectOutput(new File("/dev/null"));
+                b.redirectOutput(ProcessBuilder.Redirect.appendTo(new File(HOME, ".cache/tx/clip.log")));
                 Process p = b.start();
                 try (OutputStream o = p.getOutputStream()) {
                     if (stdin != null) o.write(stdin.getBytes(StandardCharsets.UTF_8));
