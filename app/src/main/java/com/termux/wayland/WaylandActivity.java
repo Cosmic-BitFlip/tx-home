@@ -98,6 +98,8 @@ public class WaylandActivity extends Activity implements SurfaceHolder.Callback 
     private final ClipboardManager.OnPrimaryClipChangedListener clipListener = this::pushClipboard;
     private String lastClip;
     private SurfaceView view;
+    private android.widget.TextView banner;
+    private final Runnable bannerOff = () -> { if (banner != null) banner.setVisibility(View.GONE); };
     private int bufW, bufH;
 
     @Override
@@ -148,6 +150,15 @@ public class WaylandActivity extends Activity implements SurfaceHolder.Callback 
         root.addView(arrow, new FrameLayout.LayoutParams(aw, ah));
         touch.view = view;
         touch.cursor = arrow;
+        /* tx-supervise: "tx-pref banner=<texto>" mostra isto no lugar da tela preta; banner=off esconde */
+        banner = new android.widget.TextView(this);
+        banner.setBackgroundColor(0xF0101018);
+        banner.setTextColor(0xFFE0DEF4);
+        banner.setTextSize(22);
+        banner.setGravity(android.view.Gravity.CENTER);
+        banner.setVisibility(View.GONE);
+        banner.setClickable(true); /* engole toques enquanto o compositor reinicia */
+        root.addView(banner, new FrameLayout.LayoutParams(-1, -1));
         setContentView(root);
         view.requestFocus();
     }
@@ -414,6 +425,17 @@ public class WaylandActivity extends Activity implements SurfaceHolder.Callback 
     }
 
     private void setPref(String key, String value) {
+        if ("banner".equals(key)) { /* nao e preferencia: so um aviso temporario */
+            ui.removeCallbacks(bannerOff);
+            if (banner == null) return;
+            if ("off".equals(value)) banner.setVisibility(View.GONE);
+            else {
+                banner.setText(value);
+                banner.setVisibility(View.VISIBLE);
+                ui.postDelayed(bannerOff, 90000); /* seguranca: nunca fica preso */
+            }
+            return;
+        }
         if ("gestures".equals(key)) value = ("on".equals(value) || "true".equals(value)) ? "true" : "false";
         SharedPreferences p = prefs();
         if ("touchMode".equals(key)) {
