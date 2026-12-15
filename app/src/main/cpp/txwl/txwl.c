@@ -23,6 +23,7 @@
 #include <pthread.h>
 #include <stdint.h>
 #include <string.h>
+#include <time.h>
 #include <sys/socket.h>
 #include <sys/uio.h>
 #include <sys/un.h>
@@ -48,6 +49,7 @@ static struct {
     void (*tx_apply)(void *);
     void (*tx_buffer)(void *, void *, void *, int);
     void (*tx_visible)(void *, void *, int8_t);
+    void (*ab_describe)(void *, void *);
     int (*ab_recv)(int, void **);
     void (*ab_release)(void *);
 } A;
@@ -56,10 +58,19 @@ static struct {
     ANativeWindow *win;
     void *sc;
     void *bufs[MAXBUF];
+    int bw[MAXBUF], bh[MAXBUF]; /* tamanho real de cada buffer (AHardwareBuffer_describe) */
     int w, h, shown, running, cli, last;
+    int pending, dropped; /* depois de uma rotacao: ainda sem quadro do tamanho novo */
+    long long t0;
     unsigned frames;
     char path[108];
 } S = {.cli = -1, .last = -1};
+
+static long long now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ts.tv_sec * 1000LL + ts.tv_nsec / 1000000;
+}
 
 /* protege sc, win, w, h e cli (thread da UI x thread do socket) */
 static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
@@ -81,11 +92,12 @@ static int load_api(void) {
     L(tx_apply, "ASurfaceTransaction_apply");
     L(tx_buffer, "ASurfaceTransaction_setBuffer");
     L(tx_visible, "ASurfaceTransaction_setVisibility");
+    L(ab_describe, "AHardwareBuffer_describe");
     L(ab_recv, "AHardwareBuffer_recvHandleFromUnixSocket");
     L(ab_release, "AHardwareBuffer_release");
 #undef L
     ok = A.sc_create && A.sc_release && A.tx_create && A.tx_delete && A.tx_apply && A.tx_buffer
-         && A.ab_recv && A.ab_release;
+         && A.ab_describe && A.ab_recv && A.ab_release;
     if (!ok) LOGE("faltam funcoes de ASurfaceControl/AHardwareBuffer (precisa de Android 10+)");
     return ok;
 }
@@ -113,12 +125,25 @@ static int recv_msg(int fd, Msg *m, int *fence) {
     return 0;
 }
 
-/* chamar com mu travado */
-static void present(int slot, int fence) {
+/* chamar com mu travado. Devolve 1 se o quadro foi apresentado.
+ * Buffer de tamanho diferente da surface (compositor ainda no tamanho antigo apos girar) e
+ * descartado: a tela fica no ultimo quadro valido (ou vazia, se a surface e nova). */
+static int present(int slot, int fence) {
     void *t = S.sc ? A.tx_create() : NULL;
     if (!t) { /* app em segundo plano: descarta o quadro, mas mantem a conexao */
         if (fence >= 0) close(fence);
-        return;
+        return 0;
+    }
+    if (S.bw[slot] != S.w || S.bh[slot] != S.h) {
+        if (!S.dropped++) LOGI("rot: descartando quadros %dx%d (surface %dx%d)", S.bw[slot], S.bh[slot], S.w, S.h);
+        if (fence >= 0) close(fence);
+        A.tx_delete(t);
+        return 0;
+    }
+    if (S.pending) {
+        LOGI("rot: primeiro quadro %dx%d apresentado %lld ms apos surfaceChanged (%d descartados)", S.w, S.h,
+             now_ms() - S.t0, S.dropped);
+        S.pending = 0;
     }
     if (!S.shown && A.tx_visible) {
         A.tx_visible(t, S.sc, 1);
@@ -127,6 +152,7 @@ static void present(int slot, int fence) {
     A.tx_buffer(t, S.sc, S.bufs[slot], fence); /* o framework passa a ser dono do fence fd */
     A.tx_apply(t);
     A.tx_delete(t);
+    return 1;
 }
 
 static void release_bufs(void) {
@@ -163,15 +189,20 @@ static void session(int c) {
             pthread_mutex_lock(&mu);
             if (S.bufs[m.a]) A.ab_release(S.bufs[m.a]);
             S.bufs[m.a] = ab;
+            struct { uint32_t w, h, l, f; uint64_t u; uint32_t st, r0; uint64_t r1; } d = {0};
+            A.ab_describe(ab, &d);
+            S.bw[m.a] = (int)d.w;
+            S.bh[m.a] = (int)d.h;
             if (S.last == (int)m.a) S.last = -1;
             pthread_mutex_unlock(&mu);
         } else if (m.type == M_FRAME && m.a < MAXBUF && S.bufs[m.a]) {
             int f = m.b ? fence : -1;
             if (!m.b && fence >= 0) close(fence);
             pthread_mutex_lock(&mu);
-            present((int)m.a, f);
-            S.last = (int)m.a;
-            S.frames++;
+            if (present((int)m.a, f)) {
+                S.last = (int)m.a;
+                S.frames++;
+            }
             pthread_mutex_unlock(&mu);
         } else if (fence >= 0) {
             close(fence);
@@ -238,13 +269,20 @@ JNIEXPORT jboolean JNICALL Java_com_termux_wayland_Presenter_start(JNIEnv *env, 
     if (S.win) S.sc = A.sc_create(S.win, "txwl");
     if (S.sc) {
         /* tamanho mudou: derruba o cliente pra ele realocar os buffers */
-        if (S.cli >= 0 && (w != S.w || h != S.h)) shutdown(S.cli, SHUT_RDWR);
+        int changed = w != S.w || h != S.h;
+        if (changed) {
+            if (S.cli >= 0) shutdown(S.cli, SHUT_RDWR);
+            S.last = -1; /* quadro antigo nunca volta a tela */
+            S.pending = 1;
+            S.dropped = 0;
+            S.t0 = now_ms();
+        }
         S.w = w;
         S.h = h;
         S.shown = 0;
         ok = 1;
-        /* P1: surface nova mostra ja o ultimo quadro, sem esperar o compositor ter damage */
-        if (S.last >= 0 && S.bufs[S.last] && S.w == w && S.h == h) present(S.last, -1);
+        /* P1: surface nova (mesmo tamanho) mostra ja o ultimo quadro, sem esperar damage */
+        if (!changed && S.last >= 0 && S.bufs[S.last]) present(S.last, -1);
         if (!S.running) {
             pthread_t th;
             strncpy(S.path, p, sizeof S.path - 1);
