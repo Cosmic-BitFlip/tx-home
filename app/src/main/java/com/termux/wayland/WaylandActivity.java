@@ -377,6 +377,12 @@ public class WaylandActivity extends Activity implements SurfaceHolder.Callback 
         Presenter.mkfifo(RUN + "/control.fifo");
         Presenter.mkfifo(RUN + "/touchbridge.fifo");
         touch.fifo = RUN + "/touchbridge.fifo";
+        Presenter.mkfifo(RUN + "/gesture.fifo"); /* quem ouve: tx-ctl gesturewatch */
+        touch.density = getResources().getDisplayMetrics().density;
+        touch.listener = g -> {
+            if ("down".equals(g)) buzz(35);
+            Presenter.bridge(RUN + "/gesture.fifo", g + "\n");
+        };
         if (control != null) return;
         control = new Thread(() -> {
             try {
@@ -398,7 +404,17 @@ public class WaylandActivity extends Activity implements SurfaceHolder.Callback 
         control.start();
     }
 
+    private void buzz(int ms) {
+        try {
+            android.os.Vibrator v = (android.os.Vibrator) getSystemService(VIBRATOR_SERVICE);
+            if (v != null) v.vibrate(android.os.VibrationEffect.createOneShot(ms, android.os.VibrationEffect.DEFAULT_AMPLITUDE));
+        } catch (Exception e) {
+            Log.w("txwl", "vibrar", e);
+        }
+    }
+
     private void setPref(String key, String value) {
+        if ("gestures".equals(key)) value = ("on".equals(value) || "true".equals(value)) ? "true" : "false";
         SharedPreferences p = prefs();
         if ("touchMode".equals(key)) {
             if ("next".equals(value))
@@ -436,12 +452,14 @@ public class WaylandActivity extends Activity implements SurfaceHolder.Callback 
         touch.mode = p.getString("txTouchMode", "direct");
         touch.dragScroll = p.getBoolean("dragScroll", false);
         touch.debug = p.getBoolean("debug", false);
+        touch.gestures = p.getBoolean("gestures", true);
         loadShim();
         Map<String, Object> all = new TreeMap<>(p.getAll());
         all.remove("txTouchMode");
         all.put("touchMode", touch.mode);
         all.put("dragScroll", touch.dragScroll);
         all.put("debug", touch.debug);
+        all.put("gestures", touch.gestures ? "on" : "off");
         all.put("volumeKeys", p.getString("volumeKeys", "compositor"));
         all.put("backKey", p.getString("backKey", "keyboard"));
         all.put("clipboardSync", p.getBoolean("clipboardSync", true));

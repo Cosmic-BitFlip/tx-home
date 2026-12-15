@@ -18,8 +18,17 @@ final class TouchRouter {
     private static final int NATIVE = 0x800000; /* vira o bit 31 do campo a */
     private static final int M_KEY = 4, M_SCROLL = 5;
 
+    /** gesto de 3 dedos reconhecido: "up", "down", "left" ou "right" */
+    interface GestureListener { void onGesture(String g); }
+
     String mode = "direct";
     boolean dragScroll, shim, directOk, debug;
+    boolean gestures = true;
+    float density = 3f;
+    GestureListener listener;
+    private boolean gSwallow, gFired;
+    private float gx0, gy0;
+    private long gDown, gt0;
     String fifo;
     int bufW, bufH;
     private float cx = -1, cy = -1;
@@ -128,10 +137,98 @@ final class TouchRouter {
 
     void handle(View v, MotionEvent e) {
         view = v;
+        if (gestures && gesture(e)) return;
         bridge(e);
         if (debug) Log.i("txwl", "touch " + MotionEvent.actionToString(e.getAction()) + " n=" + e.getPointerCount() + " modo=" + mode);
         if ("direct".equals(mode) && shim && directOk) direct(e);
         else pointer(e);
+    }
+
+    /**
+     * Gestos de 3 dedos (o desktop; 2 dedos sao sempre dos apps). Nao comecam a menos de 24 dp
+     * de uma borda (bordas sao do Android) e exigem distancia e velocidade minimas.
+     * Retorna true enquanto o toque pertence ao gesto: nada disso chega ao cliente Wayland.
+     */
+    private boolean gesture(MotionEvent e) {
+        int a = e.getActionMasked(), n = e.getPointerCount();
+        if (a == MotionEvent.ACTION_DOWN) {
+            gSwallow = false;
+            gDown = e.getEventTime();
+        }
+        if (gSwallow) {
+            if (a == MotionEvent.ACTION_UP || a == MotionEvent.ACTION_CANCEL) gSwallow = false;
+            else if (a == MotionEvent.ACTION_MOVE && !gFired && n == 3) gMove(e);
+            else if (n > 3) gFired = true; /* 4 dedos: nao e gesto de 3 */
+            return true;
+        }
+        if (a != MotionEvent.ACTION_POINTER_DOWN || n != 3 || e.getEventTime() - gDown > 450) return false;
+        float edge = 24 * density;
+        for (int i = 0; i < 3; i++) {
+            float x = e.getX(i), y = e.getY(i);
+            if (x < edge || y < edge || x > view.getWidth() - edge || y > view.getHeight() - edge) {
+                if (debug) Log.i("txwl", "gesto ignorado: dedo na borda");
+                return false;
+            }
+        }
+        /* o gesto assume: cancela o que os 2 primeiros dedos ja mandaram ao cliente */
+        gSwallow = true;
+        gFired = false;
+        gx0 = cx3(e, true);
+        gy0 = cx3(e, false);
+        gt0 = e.getEventTime();
+        cancelClient(e);
+        if (debug) Log.i("txwl", "gesto de 3 dedos iniciado");
+        return true;
+    }
+
+    private static float cx3(MotionEvent e, boolean x) {
+        float s = 0;
+        for (int i = 0; i < 3; i++) s += x ? e.getX(i) : e.getY(i);
+        return s / 3;
+    }
+
+    private void gMove(MotionEvent e) {
+        float dx = (cx3(e, true) - gx0) / density, dy = (cx3(e, false) - gy0) / density; /* em dp */
+        float d = (float) Math.hypot(dx, dy);
+        long dt = Math.max(1, e.getEventTime() - gt0);
+        if (d < 64) {
+            if (dt > 900) gFired = true; /* lento demais: nao e gesto */
+            return;
+        }
+        gFired = true;
+        if (d / dt < 0.12f) {
+            if (debug) Log.i("txwl", "gesto lento demais: " + d + "dp em " + dt + "ms");
+            return;
+        }
+        String g;
+        if (Math.abs(dy) > 1.5f * Math.abs(dx)) g = dy < 0 ? "up" : "down";
+        else if (Math.abs(dx) > 1.5f * Math.abs(dy)) g = dx < 0 ? "left" : "right";
+        else return;
+        if (debug) Log.i("txwl", "gesto " + g + " " + d + "dp " + dt + "ms");
+        if (listener != null) listener.onGesture(g);
+    }
+
+    /** solta o que os dois primeiros dedos ja mandaram ao cliente (um toque curto ainda pode virar clique) */
+    private void cancelClient(MotionEvent e) {
+        int n = e.getPointerCount();
+        if (fifo != null) {
+            StringBuilder b = new StringBuilder();
+            for (int i = 0; i < n; i++)
+                b.append(e.getEventTime()).append(" cancel ").append(e.getPointerId(i)).append(' ')
+                        .append((int) bx(e.getX(i))).append(' ').append((int) by(e.getY(i))).append(" 0\n");
+            Presenter.bridge(fifo, b.append("frame\n").toString());
+        }
+        if ("direct".equals(mode) && shim && directOk) {
+            for (int i = 0; i < n; i++)
+                if (i != e.getActionIndex()) send(UP, (e.getPointerId(i) & 0xff) | NATIVE, bx(e.getX(i)), by(e.getY(i)));
+        } else {
+            h.removeCallbacks(longPress);
+            h.removeCallbacks(fling);
+            if (dragging) send(UP, 0, cx, cy);
+            if (shim) scroll(0, 0);
+            dragging = pinch = false;
+            moved = true;
+        }
     }
 
     private void direct(MotionEvent e) {
